@@ -161,6 +161,7 @@ class PasswordResetOTP(models.Model):
     PURPOSE_CHOICES = [
         ('PASSWORD_RESET', 'Password Reset'),
         ('MPIN_RESET', 'MPIN Reset'),
+        ('LOGIN_OTP', 'Login OTP'),
     ]
 
     user = models.ForeignKey(User, on_delete=models.CASCADE)

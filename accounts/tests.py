@@ -952,11 +952,17 @@ class PrimeLockerProRequirementsTests(TestCase):
         # 4. Forgot MPIN + Reset invalidates old MPIN
         forgot_resp = anon.post('/api/auth/mpin/forgot/', {'mobile_number': '+91 98555 51234'}, format='json')
         self.assertEqual(forgot_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(forgot_resp.data.get('resend_countdown_seconds'), 60)
         mpin_otp = PasswordResetOTP.objects.filter(user=self.retailer, purpose='MPIN_RESET', is_used=False).latest('created_at')
 
         # Purpose isolation: MPIN_RESET OTP cannot be used on password-reset-verify-otp
         cross_purpose = anon.post('/api/auth/password-reset-verify-otp/', {'mobile_number': '9855551234', 'otp': mpin_otp.otp}, format='json')
         self.assertEqual(cross_purpose.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Standalone MPIN OTP verification
+        verify_otp_resp = anon.post('/api/auth/mpin/verify-otp/', {'mobile_number': '9855551234', 'otp': mpin_otp.otp}, format='json')
+        self.assertEqual(verify_otp_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(verify_otp_resp.data.get('valid'))
 
         # Reset MPIN
         reset_resp = anon.post('/api/auth/mpin/reset/', {
@@ -984,6 +990,88 @@ class PrimeLockerProRequirementsTests(TestCase):
         new_mpin_login = anon.post('/api/auth/mpin/login/', {'mobile_number': '9855551234', 'mpin': '998877'}, format='json')
         self.assertEqual(new_mpin_login.status_code, status.HTTP_200_OK)
         self.assertIn('access', new_mpin_login.data)
+
+    def test_login_with_otp_complete_flow(self):
+        """Verifies Login via OTP flow: send OTP, resend timer, unregistered rejection, verify OTP, JWT issuance."""
+        from accounts.models import PasswordResetOTP
+
+        anon = APIClient()
+
+        # 1. Unregistered mobile number rejected with 404
+        unreg_resp = anon.post('/api/auth/login-otp/send/', {'mobile_number': '9111223344'}, format='json')
+        self.assertEqual(unreg_resp.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertIn("No registered account found", unreg_resp.data.get('error', ''))
+
+        # 2. Registered retailer sends Login OTP
+        send_resp = anon.post('/api/auth/login-otp/send/', {'mobile_number': '9855551234'}, format='json')
+        self.assertEqual(send_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(send_resp.data.get('success'))
+        self.assertEqual(send_resp.data.get('resend_countdown_seconds'), 60)
+
+        # 3. Fast resend rejected by cooldown timer (429)
+        fast_resend = anon.post('/api/auth/login-otp/send/', {'mobile_number': '9855551234'}, format='json')
+        self.assertEqual(fast_resend.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn("Please wait", fast_resend.data.get('error', ''))
+
+        otp_record = PasswordResetOTP.objects.filter(user=self.retailer, purpose='LOGIN_OTP', is_used=False).latest('created_at')
+
+        # 4. Wrong OTP rejected with 400
+        bad_otp_resp = anon.post('/api/auth/login-otp/verify/', {'mobile_number': '9855551234', 'otp': '000000'}, format='json')
+        self.assertEqual(bad_otp_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 5. Purpose isolation: LOGIN_OTP cannot be used to reset password or MPIN
+        cross_pwd = anon.post('/api/auth/password-reset-confirm/', {
+            'mobile_number': '9855551234',
+            'otp': otp_record.otp,
+            'new_password': 'HackedPassword@123',
+            'confirm_password': 'HackedPassword@123',
+        }, format='json')
+        self.assertEqual(cross_pwd.status_code, status.HTTP_400_BAD_REQUEST)
+
+        cross_mpin = anon.post('/api/auth/mpin/reset/', {
+            'mobile_number': '9855551234',
+            'otp': otp_record.otp,
+            'new_mpin': '1234',
+            'confirm_mpin': '1234',
+        }, format='json')
+        self.assertEqual(cross_mpin.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 6. Correct OTP logs in and issues JWT tokens
+        good_otp_resp = anon.post('/api/auth/login-otp/verify/', {'mobile_number': '9855551234', 'otp': otp_record.otp}, format='json')
+        self.assertEqual(good_otp_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('access', good_otp_resp.data)
+        self.assertIn('refresh', good_otp_resp.data)
+        self.assertEqual(good_otp_resp.data['user']['username'], 'ret_pro')
+
+        # 7. Replay / reuse OTP rejected with 400
+        replay_resp = anon.post('/api/auth/login-otp/verify/', {'mobile_number': '9855551234', 'otp': otp_record.otp}, format='json')
+        self.assertEqual(replay_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 8. Test alias routes: /api/auth/otp/send/ and /api/auth/otp/login/
+        PasswordResetOTP.objects.filter(user=self.retailer).delete()
+        alias_send = anon.post('/api/auth/otp/send/', {'mobile_number': '+91 98555 51234'}, format='json')
+        self.assertEqual(alias_send.status_code, status.HTTP_200_OK)
+        new_otp = PasswordResetOTP.objects.filter(user=self.retailer, purpose='LOGIN_OTP', is_used=False).latest('created_at')
+        alias_login = anon.post('/api/auth/otp/login/', {'mobile_number': '9855551234', 'otp': new_otp.otp}, format='json')
+        self.assertEqual(alias_login.status_code, status.HTTP_200_OK)
+        self.assertIn('access', alias_login.data)
+
+    def test_account_recovery_unregistered_number_rejected(self):
+        """Verifies that all recovery and login endpoints reject unregistered mobile numbers with 404."""
+        anon = APIClient()
+        fake_mobile = '9000000000'
+
+        # Forgot MPIN
+        resp_mpin = anon.post('/api/auth/mpin/forgot/', {'mobile_number': fake_mobile}, format='json')
+        self.assertEqual(resp_mpin.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Login OTP
+        resp_login_otp = anon.post('/api/auth/login-otp/send/', {'mobile_number': fake_mobile}, format='json')
+        self.assertEqual(resp_login_otp.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Password Reset
+        resp_pwd = anon.post('/api/auth/password-reset-request/', {'mobile_number': fake_mobile}, format='json')
+        self.assertEqual(resp_pwd.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_jio_dlt_otp_sms_dispatch_and_validity(self):
         """Verifies Jio DLT compliant OTP SMS format (PRLOCK / 1277179438043729654) and 5-min validity."""

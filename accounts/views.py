@@ -25,6 +25,9 @@ from .serializers import (
     MPINLoginSerializer,
     MPINForgotSerializer,
     MPINResetSerializer,
+    LoginOTPRequestSerializer,
+    LoginOTPVerifySerializer,
+    MPINVerifyOTPSerializer,
     build_auth_user_payload,
     build_login_response_data,
     AuditLogSerializer,
@@ -1873,12 +1876,24 @@ def _send_otp_sms(mobile_number, otp_code, purpose):
         return False
 
 
-def _issue_and_send_otp(user, purpose):
+def _issue_and_send_otp(user, purpose, cooldown_seconds=60):
+    from django.utils import timezone
+    # Check cooldown: only allow one OTP generation per cooldown_seconds
+    recent_otp = PasswordResetOTP.objects.filter(
+        user=user,
+        purpose=purpose,
+        created_at__gte=timezone.now() - timezone.timedelta(seconds=cooldown_seconds)
+    ).order_by('-created_at').first()
+    if recent_otp:
+        elapsed = (timezone.now() - recent_otp.created_at).total_seconds()
+        remaining = max(1, int(cooldown_seconds - elapsed))
+        return None, remaining
+
     PasswordResetOTP.objects.filter(user=user, purpose=purpose, is_used=False).update(is_used=True)
     otp_code = str(secrets.randbelow(900000) + 100000)
     otp_record = PasswordResetOTP.objects.create(user=user, otp=otp_code, purpose=purpose)
     _send_otp_sms(user.mobile_number, otp_code, purpose)
-    return otp_record
+    return otp_record, cooldown_seconds
 
 
 def _verify_user_otp(identifier, otp_code, purpose):
@@ -1896,15 +1911,47 @@ def _verify_user_otp(identifier, otp_code, purpose):
     return user, None
 
 
-def _handle_otp_request(serializer_cls, request, purpose):
+def _handle_otp_request(serializer_cls, request, purpose, strict_user_check=True):
     serializer = serializer_cls(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-    user = _find_user_by_identifier(serializer.validated_data['identifier'])
-    if user:
-        _issue_and_send_otp(user, purpose)
+    identifier = serializer.validated_data['identifier']
+    user = _find_user_by_identifier(identifier)
+
+    if not user:
+        if strict_user_check:
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        return Response(
+            {"message": "If the account exists, an OTP has been sent.", "resend_countdown_seconds": 60},
+            status=status.HTTP_200_OK,
+        )
+
+    if not user.is_active:
+        return Response(
+            {"error": "This account is inactive. Please contact support."},
+            status=status.HTTP_403_FORBIDDEN
+        )
+
+    otp_record, cooldown_or_remaining = _issue_and_send_otp(user, purpose)
+    if not otp_record:
+        return Response(
+            {
+                "error": f"Please wait {cooldown_or_remaining} seconds before requesting a new OTP.",
+                "resend_countdown_seconds": cooldown_or_remaining
+            },
+            status=status.HTTP_429_TOO_MANY_REQUESTS
+        )
+
     return Response(
-        {"message": "If the account exists, an OTP has been sent."},
+        {
+            "success": True,
+            "message": "OTP sent successfully to registered mobile number.",
+            "resend_countdown_seconds": cooldown_or_remaining,
+            "mobile_number": user.mobile_number or identifier,
+        },
         status=status.HTTP_200_OK,
     )
 
@@ -1913,7 +1960,7 @@ class PasswordResetRequestView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        return _handle_otp_request(PasswordResetRequestSerializer, request, 'PASSWORD_RESET')
+        return _handle_otp_request(PasswordResetRequestSerializer, request, 'PASSWORD_RESET', strict_user_check=True)
 
 
 class PasswordResetVerifyOTPView(APIView):
@@ -2032,7 +2079,47 @@ class MPINForgotView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        return _handle_otp_request(MPINForgotSerializer, request, 'MPIN_RESET')
+        return _handle_otp_request(MPINForgotSerializer, request, 'MPIN_RESET', strict_user_check=True)
+
+
+class MPINVerifyOTPView(APIView):
+    """
+    POST /api/auth/mpin/verify-otp/
+    Standalone OTP verification endpoint for Forgot MPIN / Reset MPIN.
+    Allows frontend to confirm OTP is correct before showing the "Enter New MPIN" screen.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = MPINVerifyOTPSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        identifier = serializer.validated_data['identifier']
+        otp_code = serializer.validated_data['otp']
+
+        user = _find_user_by_identifier(identifier)
+        if not user:
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET')
+        if not otp_record:
+            return Response(
+                {"valid": False, "error": "Invalid or expired OTP."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "valid": True,
+                "success": True,
+                "message": "OTP verified successfully. You can now create your new MPIN.",
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class MPINResetView(APIView):
@@ -2045,6 +2132,13 @@ class MPINResetView(APIView):
         identifier = serializer.validated_data['identifier']
         otp_code = serializer.validated_data['otp']
         new_mpin = serializer.validated_data['new_mpin']
+
+        user = _find_user_by_identifier(identifier)
+        if not user:
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
         user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET')
         if not otp_record:
@@ -2062,6 +2156,71 @@ class MPINResetView(APIView):
         )
         return Response(
             {"message": "MPIN reset successful.", "has_mpin": True},
+            status=status.HTTP_200_OK,
+        )
+
+
+class LoginOTPSendView(APIView):
+    """
+    POST /api/auth/login-otp/send/ (alias /api/auth/otp/send/)
+    Sends a 6-digit OTP to the registered retailer mobile number with a 60-second resend cooldown timer.
+    Rejects unregistered mobile numbers with 404.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        return _handle_otp_request(LoginOTPRequestSerializer, request, 'LOGIN_OTP', strict_user_check=True)
+
+
+class LoginOTPVerifyView(APIView):
+    """
+    POST /api/auth/login-otp/verify/ (alias /api/auth/otp/login/)
+    Verifies the 6-digit login OTP for the registered retailer mobile number.
+    Returns full JWT tokens, user payload, and logs AuditLog(action="OTP_LOGIN").
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = LoginOTPVerifySerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        identifier = serializer.validated_data['identifier']
+        otp_code = serializer.validated_data['otp']
+        keep_me_signed_in = serializer.validated_data.get('keep_me_signed_in', True)
+
+        user = _find_user_by_identifier(identifier)
+        if not user:
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if not user.is_active:
+            return Response(
+                {"error": "This account is inactive. Please contact support."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'LOGIN_OTP')
+        if not otp_record:
+            return Response(
+                {"error": "Invalid or expired OTP. Please enter the correct OTP or request a new one."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Mark OTP as used to prevent replay
+        otp_record.is_used = True
+        otp_record.save(update_fields=['is_used'])
+
+        AuditLog.objects.create(
+            user=user,
+            action="OTP_LOGIN",
+            ip_address=get_client_ip(request),
+            details={"method": "mobile_otp", "mobile_number": user.mobile_number}
+        )
+
+        return Response(
+            build_login_response_data(user, keep_me_signed_in=keep_me_signed_in),
             status=status.HTTP_200_OK,
         )
 

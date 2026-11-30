@@ -846,6 +846,41 @@ class MPINResetSerializer(serializers.Serializer):
         attrs['new_mpin'] = new_mpin
         return attrs
 
+
+class LoginOTPRequestSerializer(serializers.Serializer):
+    mobile_number = serializers.CharField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        return extract_login_identifier(attrs)
+
+
+class LoginOTPVerifySerializer(serializers.Serializer):
+    mobile_number = serializers.CharField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True)
+    otp = serializers.CharField(required=True, max_length=6)
+    keep_me_signed_in = serializers.BooleanField(required=False, default=True)
+
+    def validate(self, attrs):
+        extract_login_identifier(attrs)
+        attrs['otp'] = str(attrs['otp']).strip()
+        if not attrs['otp'].isdigit() or len(attrs['otp']) != 6:
+            raise serializers.ValidationError({"otp": "OTP must be a 6-digit numeric code."})
+        return attrs
+
+
+class MPINVerifyOTPSerializer(serializers.Serializer):
+    mobile_number = serializers.CharField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True)
+    otp = serializers.CharField(required=True, max_length=6)
+
+    def validate(self, attrs):
+        extract_login_identifier(attrs)
+        attrs['otp'] = str(attrs['otp']).strip()
+        if not attrs['otp'].isdigit() or len(attrs['otp']) != 6:
+            raise serializers.ValidationError({"otp": "OTP must be a 6-digit numeric code."})
+        return attrs
+
 class ChangePasswordSerializer(serializers.Serializer):
     old_password = serializers.CharField(required=True, write_only=True)
     new_password = serializers.CharField(required=True, write_only=True)
