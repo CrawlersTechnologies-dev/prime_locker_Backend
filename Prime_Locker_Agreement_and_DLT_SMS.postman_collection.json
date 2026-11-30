@@ -1079,7 +1079,7 @@
       ]
     },
     {
-      "name": "7. Retailer & Partner Password Reset (Admin Support)",
+      "name": "7. User & Partner Password Reset (Admin Support)",
       "item": [
         {
           "name": "7.1 Admin Reset Retailer Password (Custom Password)",
@@ -1180,6 +1180,141 @@
               ]
             },
             "description": "Reset a retailer password by providing their registered mobile number or username."
+          }
+        },
+        {
+          "name": "7.4 Admin Reset Any User Password by ID (Universal Endpoint)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"new_password\": \"NewUserPass@2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/users/{{target_user_id}}/reset-password/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "users",
+                "{{target_user_id}}",
+                "reset-password",
+                ""
+              ]
+            },
+            "description": "Super Admin or authorized manager resets password for ANY user account (Super Distributor, Distributor, Sub Distributor, Retailer, Customer, or Staff) using their user ID."
+          }
+        },
+        {
+          "name": "7.5 Admin Reset Any User Password (Auto-Generate Temporary Password)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/users/{{target_user_id}}/reset-password/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "users",
+                "{{target_user_id}}",
+                "reset-password",
+                ""
+              ]
+            },
+            "description": "Super Admin resets password for ANY user account without providing new_password. System auto-generates secure temporary password PL@{mobile[-4:]}."
+          }
+        },
+        {
+          "name": "7.6 Admin Reset User Password by Search (Mobile / Username / ID)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"mobile_number\": \"9811223344\",\n  \"new_password\": \"NewSecurePass@2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/users/reset-password/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "users",
+                "reset-password",
+                ""
+              ]
+            },
+            "description": "Universal reset endpoint supporting search lookup by mobile_number, username, or user_id in request body."
+          }
+        },
+        {
+          "name": "7.7 Super Admin Reset Staff Member Password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"new_password\": \"StaffSecurePass@2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/staff/{{staff_id}}/reset-password/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "staff",
+                "{{staff_id}}",
+                "reset-password",
+                ""
+              ]
+            },
+            "description": "Super Admin resets password for internal company staff member (Operations, Collections, Support, Viewer)."
           }
         }
       ]

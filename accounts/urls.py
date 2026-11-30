@@ -37,6 +37,7 @@ from .views import (
     RetailerUPIMandateStatusView,
     UserRoleTransferView,
     UserParentReassignView,
+    UserPasswordResetView,
 )
 
 router = DefaultRouter()
@@ -81,5 +82,7 @@ urlpatterns = [
     path('users/<int:pk>/transfer-role/', UserRoleTransferView.as_view(), name='user_transfer_role'),
     path('users/<int:pk>/reassign-parent/', UserParentReassignView.as_view(), name='user_reassign_parent'),
     path('users/<int:pk>/eligible-parents/', UserParentReassignView.as_view(), name='user_eligible_parents'),
+    path('users/<int:pk>/reset-password/', UserPasswordResetView.as_view(), name='user_reset_password_detail'),
+    path('users/reset-password/', UserPasswordResetView.as_view(), name='user_reset_password_search'),
     path('', include(router.urls)),
 ]

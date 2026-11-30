@@ -226,6 +226,114 @@ def get_eligible_parents_for_user(target_user):
         })
     return result
 
+def execute_admin_password_reset(target_user, requesting_user, request=None, new_password=""):
+    from accounts.models import is_company_user, Role, NotificationType
+    from accounts.permissions import is_downstream_user
+
+    # 1. Customers and Staff Viewers are completely forbidden
+    if requesting_user.role == Role.CUSTOMER:
+        return False, {"detail": "Customers do not have permission to reset passwords for other accounts."}, status.HTTP_403_FORBIDDEN
+    if requesting_user.role == Role.STAFF_VIEWER:
+        return False, {"detail": "Viewer staff accounts have read-only access."}, status.HTTP_403_FORBIDDEN
+
+    # 2. Cannot reset Super Admin password via API
+    if target_user.role == Role.SUPER_ADMIN:
+        return False, {"detail": "Super Admin password cannot be reset via this endpoint."}, status.HTTP_400_BAD_REQUEST
+
+    # 3. Cannot reset own password via admin reset (must use /api/auth/change-password/)
+    if requesting_user.id == target_user.id:
+        return False, {"detail": "To change your own password, please use the /api/auth/change-password/ endpoint."}, status.HTTP_400_BAD_REQUEST
+
+    # 4. Staff accounts: Only Super Admin can reset staff passwords
+    if target_user.role in (Role.STAFF_OPERATIONS, Role.STAFF_COLLECTIONS, Role.STAFF_SUPPORT, Role.STAFF_VIEWER):
+        if requesting_user.role != Role.SUPER_ADMIN:
+            return False, {"detail": "Only Super Admin can reset passwords for staff accounts."}, status.HTTP_403_FORBIDDEN
+
+    # 5. Non-company users (Retailers, Distributors) can only reset their own downstream network
+    if not is_company_user(requesting_user):
+        if requesting_user.role == Role.RETAILER and target_user.role == Role.CUSTOMER:
+            is_parent = (target_user.parent_id == requesting_user.id)
+            has_contract = target_user.emi_contracts.filter(retailer=requesting_user).exists()
+            from devices.models import Device
+            has_device = Device.objects.filter(customer=target_user, retailer=requesting_user).exists()
+            if not (is_parent or has_contract or has_device):
+                return False, {"detail": "You do not have permission to reset the password for this customer (not registered under your store)."}, status.HTTP_403_FORBIDDEN
+        else:
+            if not (is_downstream_user(requesting_user, target_user) or target_user in requesting_user.get_all_subordinates()):
+                return False, {"detail": f"You do not have permission to reset the password for this {target_user.role}."}, status.HTTP_403_FORBIDDEN
+
+    # 6. Determine new password
+    new_password = str(new_password or '').strip()
+    if not new_password:
+        mob = str(target_user.mobile_number or '').strip()
+        if len(mob) >= 4:
+            new_password = f"PL@{mob[-4:]}"
+        else:
+            import random
+            new_password = f"PL@{random.randint(1000, 9999)}"
+    else:
+        if len(new_password) < 6:
+            return False, {"detail": "Password must be at least 6 characters long."}, status.HTTP_400_BAD_REQUEST
+
+    target_user.set_password(new_password)
+    target_user.save(update_fields=['password'])
+
+    ip = get_client_ip(request) if request else "127.0.0.1"
+    AuditLog.objects.create(
+        user=requesting_user,
+        action=f"ADMIN_RESET_{target_user.role}_PASSWORD",
+        ip_address=ip,
+        details={
+            "target_id": target_user.id,
+            "target_username": target_user.username,
+            "target_role": target_user.role,
+            "target_mobile": target_user.mobile_number,
+            "reset_by": requesting_user.username,
+            "reset_by_role": requesting_user.role
+        }
+    )
+
+    # Send in-app notification
+    try:
+        from accounts.views import send_system_notification
+        send_system_notification(
+            recipient=target_user,
+            title="Password Reset by Admin",
+            message=f"Your password has been reset by {requesting_user.username} ({requesting_user.get_role_display()}).",
+            notification_type=NotificationType.SYSTEM,
+            reference_id=target_user.id,
+            sender=requesting_user
+        )
+    except Exception:
+        pass
+
+    # WhatsApp notification
+    try:
+        from accounts.whatsapp import WhatsAppService
+        if target_user.mobile_number:
+            WhatsAppService.send_template(
+                phone_number=target_user.mobile_number,
+                template_name='password_reset_by_store',
+                parameters={
+                    'customer_name': target_user.first_name or target_user.username,
+                    'new_password': new_password
+                },
+                recipient_name=target_user.first_name
+            )
+    except Exception:
+        pass
+
+    return True, {
+        "success": True,
+        "message": f"Password for {target_user.get_role_display()} '{target_user.first_name or target_user.username}' has been successfully reset.",
+        "user_id": target_user.id,
+        "username": target_user.username,
+        "role": target_user.role,
+        "name": f"{target_user.first_name} {target_user.last_name}".strip() or target_user.username,
+        "mobile_number": target_user.mobile_number,
+        "temporary_password": new_password
+    }, status.HTTP_200_OK
+
 def get_client_ip(request):
     x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
     if x_forwarded_for:
@@ -462,111 +570,11 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
         return self._do_partner_password_reset(target, request)
 
     def _do_partner_password_reset(self, partner, request):
-        user = request.user
-
-        # 1. Permission / Hierarchy check
-        if user.role == 'CUSTOMER':
-            return Response(
-                {"detail": "Customers do not have permission to reset partner passwords."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        if user.role == 'STAFF_VIEWER':
-            return Response(
-                {"detail": "Viewer staff accounts have read-only access."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        from accounts.permissions import is_downstream_user
-        from accounts.models import is_company_user
-        # Non-company users can only reset passwords for their own downstream network
-        if not is_company_user(user):
-            if not (is_downstream_user(user, partner) or partner in user.get_all_subordinates()):
-                return Response(
-                    {"detail": f"You do not have permission to reset the password for this {partner.role}."},
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
-        # Cannot reset own password via admin reset (must use /api/auth/change-password/)
-        if user.id == partner.id:
-            return Response(
-                {"detail": "To change your own password, please use the /api/auth/change-password/ endpoint."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        # 2. Determine new password
-        new_password = request.data.get('new_password', '').strip()
-        if not new_password:
-            mob = str(partner.mobile_number or '').strip()
-            if len(mob) >= 4:
-                new_password = f"PL@{mob[-4:]}"
-            else:
-                import random
-                new_password = f"PL@{random.randint(1000, 9999)}"
-        else:
-            if len(new_password) < 6:
-                return Response(
-                    {"detail": "Password must be at least 6 characters long."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-        partner.set_password(new_password)
-        partner.save(update_fields=['password'])
-
-        AuditLog.objects.create(
-            user=user,
-            action=f"ADMIN_RESET_{partner.role}_PASSWORD",
-            ip_address=get_client_ip(request),
-            details={
-                "target_id": partner.id,
-                "target_username": partner.username,
-                "target_role": partner.role,
-                "target_mobile": partner.mobile_number,
-                "reset_by": user.username,
-                "reset_by_role": user.role
-            }
+        new_password = request.data.get('new_password', '')
+        success, data, status_code = execute_admin_password_reset(
+            partner, request.user, request=request, new_password=new_password
         )
-
-        # Send in-app notification to the partner
-        try:
-            from accounts.views import send_system_notification
-            from accounts.models import NotificationType
-            send_system_notification(
-                recipient=partner,
-                title="Password Reset by Admin",
-                message=f"Your password has been reset by {user.username} ({user.get_role_display()}).",
-                notification_type=NotificationType.SYSTEM,
-                reference_id=partner.id,
-                sender=user
-            )
-        except Exception:
-            pass
-
-        # Send WhatsApp / SMS notification if mobile exists
-        try:
-            from accounts.whatsapp import WhatsAppService
-            if partner.mobile_number:
-                WhatsAppService.send_template(
-                    phone_number=partner.mobile_number,
-                    template_name='password_reset_by_store',
-                    parameters={
-                        'customer_name': partner.first_name or partner.username,
-                        'new_password': new_password
-                    },
-                    recipient_name=partner.first_name
-                )
-        except Exception:
-            pass
-
-        return Response({
-            "success": True,
-            "message": f"Password for {partner.get_role_display()} '{partner.first_name or partner.username}' has been successfully reset.",
-            "user_id": partner.id,
-            "username": partner.username,
-            "role": partner.role,
-            "name": f"{partner.first_name} {partner.last_name}".strip() or partner.username,
-            "mobile_number": partner.mobile_number,
-            "temporary_password": new_password
-        }, status=status.HTTP_200_OK)
+        return Response(data, status=status_code)
 
     def _do_partner_role_transfer(self, target_user, request):
         user = request.user
@@ -1720,91 +1728,11 @@ class CustomerViewSet(BaseRoleViewSet):
         return self._do_customer_password_reset(customer, request)
 
     def _do_customer_password_reset(self, customer, request):
-        user = request.user
-
-        # 1. Role / Hierarchy check
-        if user.role == 'CUSTOMER':
-            return Response(
-                {"detail": "Customers do not have permission to reset passwords for other accounts."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        if user.role == 'STAFF_VIEWER':
-            return Response(
-                {"detail": "Viewer staff accounts have read-only access."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        # If user is RETAILER, customer must be enrolled with or owned by this retailer
-        if user.role == 'RETAILER':
-            is_parent = (customer.parent_id == user.id)
-            has_contract = customer.emi_contracts.filter(retailer=user).exists()
-            from devices.models import Device
-            has_device = Device.objects.filter(customer=customer, retailer=user).exists()
-            if not (is_parent or has_contract or has_device):
-                return Response(
-                    {"detail": "You do not have permission to reset the password for this customer (not registered under your store)."},
-                    status=status.HTTP_403_FORBIDDEN
-                )
-        elif not is_company_user(user):
-            # Check downline hierarchy for distributors
-            from accounts.permissions import is_downstream_user
-            if not (is_downstream_user(user, customer) or customer in user.get_all_subordinates()):
-                return Response(
-                    {"detail": "You do not have permission to manage this customer."},
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
-        # 2. Determine new password
-        # If provided in request body, use it; otherwise generate default PL@{mobile[-4:]} or 4-digit PIN
-        new_password = request.data.get('new_password', '').strip()
-        if not new_password:
-            mob = str(customer.mobile_number or '').strip()
-            if len(mob) >= 4:
-                new_password = f"PL@{mob[-4:]}"
-            else:
-                import random
-                new_password = f"PL@{random.randint(1000, 9999)}"
-
-        customer.set_password(new_password)
-        customer.save(update_fields=['password'])
-
-        AuditLog.objects.create(
-            user=user,
-            action="STORE_RESET_CUSTOMER_PASSWORD",
-            ip_address=get_client_ip(request),
-            details={
-                "customer_id": customer.id,
-                "customer_username": customer.username,
-                "customer_mobile": customer.mobile_number,
-                "reset_by": user.username,
-                "reset_by_role": user.role
-            }
+        new_password = request.data.get('new_password', '')
+        success, data, status_code = execute_admin_password_reset(
+            customer, request.user, request=request, new_password=new_password
         )
-
-        # Send WhatsApp notification if customer mobile exists
-        try:
-            from accounts.whatsapp import WhatsAppService
-            if customer.mobile_number:
-                WhatsAppService.send_template(
-                    phone_number=customer.mobile_number,
-                    template_name='password_reset_by_store',
-                    parameters={
-                        'customer_name': customer.first_name or customer.username,
-                        'new_password': new_password
-                    },
-                    recipient_name=customer.first_name
-                )
-        except Exception:
-            pass
-
-        return Response({
-            "success": True,
-            "message": f"Password for customer '{customer.first_name or customer.username}' has been successfully reset.",
-            "customer_id": customer.id,
-            "customer_name": f"{customer.first_name} {customer.last_name}".strip() or customer.username,
-            "mobile_number": customer.mobile_number,
-            "temporary_password": new_password
-        }, status=status.HTTP_200_OK)
+        return Response(data, status=status_code)
 
     @action(detail=True, methods=['post', 'put', 'patch', 'delete'], url_path='edit-photo')
     def edit_photo(self, request, pk=None):
@@ -3263,6 +3191,16 @@ class StaffViewSet(viewsets.ModelViewSet):
             details={"staff_id": instance.id, "email": instance.email}
         )
 
+    @action(detail=True, methods=['post'], url_path='reset-password')
+    def reset_password(self, request, pk=None):
+        """Super Admin resets password for an internal company staff member."""
+        staff_user = self.get_object()
+        new_password = request.data.get('new_password', '')
+        success, data, status_code = execute_admin_password_reset(
+            staff_user, request.user, request=request, new_password=new_password
+        )
+        return Response(data, status=status_code)
+
 
 class WhatsAppCampaignView(APIView):
     """
@@ -4013,3 +3951,46 @@ class UserParentReassignView(APIView):
             "count": len(parents),
             "eligible_parents": parents
         })
+
+
+class UserPasswordResetView(APIView):
+    """
+    POST /api/users/{id}/reset-password/
+    POST /api/users/reset-password/
+    Universal endpoint allowing Super Admin and authorized managers to reset password for ANY user.
+    Supports lookup by URL parameter {id}, or in request body: 'user_id' / 'id', 'mobile_number' / 'mobile', or 'username'.
+    Optional 'new_password' in request body; if omitted, generates secure temporary password.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk=None):
+        user_id = pk or request.data.get('user_id') or request.data.get('id')
+        mobile_number = str(request.data.get('mobile_number') or request.data.get('mobile') or '').strip()
+        username = str(request.data.get('username') or '').strip()
+
+        target_user = None
+        if user_id:
+            try:
+                target_user = User.objects.get(pk=user_id)
+            except (User.DoesNotExist, ValueError):
+                return Response(
+                    {"detail": f"User with id '{user_id}' not found."},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+        elif mobile_number:
+            target_user = _find_user_by_identifier(mobile_number)
+        elif username:
+            target_user = _find_user_by_identifier(username)
+
+        if not target_user:
+            return Response(
+                {"detail": "User not found. Please provide a valid 'user_id', 'mobile_number', or 'username'."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        new_password = request.data.get('new_password', '')
+        success, data, status_code = execute_admin_password_reset(
+            target_user, request.user, request=request, new_password=new_password
+        )
+        return Response(data, status=status_code)
+

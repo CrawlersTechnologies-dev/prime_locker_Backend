@@ -1868,6 +1868,141 @@ class AdminResetPartnerPasswordTests(TestCase):
         self.retailer.refresh_from_db()
         self.assertTrue(self.retailer.check_password('MobileReset@123'))
 
+    def test_admin_resets_any_user_password_by_id_universal_endpoint(self):
+        """Universal endpoint POST /api/users/{id}/reset-password/ works for any role"""
+        admin_client = self._client_for(self.super_admin)
+
+        # 1. Reset Retailer
+        resp_ret = admin_client.post(
+            f'/api/users/{self.retailer.id}/reset-password/',
+            {'new_password': 'UnivRetPass@2026'},
+            format='json'
+        )
+        self.assertEqual(resp_ret.status_code, status.HTTP_200_OK)
+        self.retailer.refresh_from_db()
+        self.assertTrue(self.retailer.check_password('UnivRetPass@2026'))
+
+        # 2. Reset Distributor
+        resp_dist = admin_client.post(
+            f'/api/users/{self.distributor.id}/reset-password/',
+            {'new_password': 'UnivDistPass@2026'},
+            format='json'
+        )
+        self.assertEqual(resp_dist.status_code, status.HTTP_200_OK)
+        self.distributor.refresh_from_db()
+        self.assertTrue(self.distributor.check_password('UnivDistPass@2026'))
+
+        # 3. Reset Customer
+        resp_cust = admin_client.post(
+            f'/api/users/{self.customer.id}/reset-password/',
+            {'new_password': 'UnivCustPass@2026'},
+            format='json'
+        )
+        self.assertEqual(resp_cust.status_code, status.HTTP_200_OK)
+        self.customer.refresh_from_db()
+        self.assertTrue(self.customer.check_password('UnivCustPass@2026'))
+
+    def test_admin_resets_user_password_by_search_universal_endpoint(self):
+        """Universal search endpoint POST /api/users/reset-password/ with mobile_number, username, or user_id"""
+        admin_client = self._client_for(self.super_admin)
+
+        # By mobile
+        resp1 = admin_client.post(
+            '/api/users/reset-password/',
+            {'mobile_number': '9876543210', 'new_password': 'SearchPass1@2026'},
+            format='json'
+        )
+        self.assertEqual(resp1.status_code, status.HTTP_200_OK)
+        self.retailer.refresh_from_db()
+        self.assertTrue(self.retailer.check_password('SearchPass1@2026'))
+
+        # By username
+        resp2 = admin_client.post(
+            '/api/users/reset-password/',
+            {'username': 'dist_pwd_mgr', 'new_password': 'SearchPass2@2026'},
+            format='json'
+        )
+        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
+        self.distributor.refresh_from_db()
+        self.assertTrue(self.distributor.check_password('SearchPass2@2026'))
+
+        # By user_id in body
+        resp3 = admin_client.post(
+            '/api/users/reset-password/',
+            {'user_id': self.customer.id, 'new_password': 'SearchPass3@2026'},
+            format='json'
+        )
+        self.assertEqual(resp3.status_code, status.HTTP_200_OK)
+        self.customer.refresh_from_db()
+        self.assertTrue(self.customer.check_password('SearchPass3@2026'))
+
+    def test_super_admin_resets_staff_password(self):
+        """Super Admin can reset staff password via POST /api/staff/{id}/reset-password/"""
+        staff_user = User.objects.create_user(
+            username='ops_staff_reset',
+            email='ops_reset@test.com',
+            password='OldStaffPass@123',
+            role=Role.STAFF_OPERATIONS
+        )
+        admin_client = self._client_for(self.super_admin)
+        resp = admin_client.post(
+            f'/api/staff/{staff_user.id}/reset-password/',
+            {'new_password': 'NewStaffPass@2026'},
+            format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        staff_user.refresh_from_db()
+        self.assertTrue(staff_user.check_password('NewStaffPass@2026'))
+
+    def test_non_super_admin_cannot_reset_staff_password(self):
+        """Distributor or other non-super-admins cannot reset staff password"""
+        staff_user = User.objects.create_user(
+            username='sec_staff_user',
+            email='sec_staff@test.com',
+            password='StaffPass@123',
+            role=Role.STAFF_OPERATIONS
+        )
+        dist_client = self._client_for(self.distributor)
+        resp = dist_client.post(
+            f'/api/users/{staff_user.id}/reset-password/',
+            {'new_password': 'UnauthorizedPass@2026'},
+            format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_cannot_reset_super_admin_password(self):
+        """Super Admin account password cannot be reset via reset API"""
+        dist_client = self._client_for(self.distributor)
+        resp = dist_client.post(
+            f'/api/users/{self.super_admin.id}/reset-password/',
+            {'new_password': 'TakeoverAdmin@2026'},
+            format='json'
+        )
+        # Should be blocked
+        self.assertIn(resp.status_code, [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN])
+
+    def test_admin_cannot_reset_own_password_via_admin_reset(self):
+        """Self-reset is blocked; must use change-password endpoint"""
+        admin_client = self._client_for(self.super_admin)
+        resp = admin_client.post(
+            f'/api/users/{self.super_admin.id}/reset-password/',
+            {'new_password': 'AdminSelfNew@2026'},
+            format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_password_length_validation(self):
+        """Password shorter than 6 characters is rejected with 400 Bad Request"""
+        admin_client = self._client_for(self.super_admin)
+        resp = admin_client.post(
+            f'/api/users/{self.retailer.id}/reset-password/',
+            {'new_password': '123'},
+            format='json'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('at least 6 characters', resp.data['detail'])
+
+
 
 class PlatformSettingsSupportPhoneTests(TestCase):
     def setUp(self):
