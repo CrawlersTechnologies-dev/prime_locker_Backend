@@ -1075,6 +1075,109 @@
             },
             "description": "Downloads CSV report of key transactions including Quantity and Batch ID columns."
           }
+        },
+        {
+          "name": "6.4 Select Recipient Users & View Available Keys Breakdown (Recipients List)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/keys/recipients/?role=RETAILER&search=",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "keys",
+                "recipients",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "role",
+                  "value": "RETAILER",
+                  "description": "Target downline role (e.g. RETAILER, DISTRIBUTOR)"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "description": "Search by name, mobile, username, or user ID"
+                }
+              ]
+            },
+            "description": "Display list of candidate recipients for key allocation or reclaim. Displays available keys, per-service breakdown, reclaimable keys from the caller, and current distributor details."
+          }
+        },
+        {
+          "name": "6.5 Distributor Reclaim Keys from Retailer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{distributor_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"target_user_id\": 12,\n  \"device_type\": \"DLC\",\n  \"quantity\": 5,\n  \"reason\": \"Recall unactivated keys from store\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/keys/reclaim/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "keys",
+                "reclaim",
+                ""
+              ]
+            },
+            "description": "Distributor reclaims unactivated keys from their Retailer. Validates original transfer transaction (distributor can only reclaim keys originally allocated by them). Instantly synchronizes sender and recipient wallets, updates database ownership, generates TXN-REC transaction ID, and writes audit log."
+          }
+        },
+        {
+          "name": "6.6 Super Admin Reclaim Keys from Distributor",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"target_user_id\": 8,\n  \"device_type\": \"DLC\",\n  \"quantity\": 10,\n  \"reason\": \"Admin recall of distributor inventory\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/keys/reclaim/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "keys",
+                "reclaim",
+                ""
+              ]
+            },
+            "description": "Super Admin unilateral reclaim of unactivated keys from any distributor. Synchronizes both wallets, updates database ownership, returns transaction ID, and notifies recipient."
+          }
         }
       ]
     },
@@ -2663,84 +2766,91 @@
       "name": "11. User Hierarchy & Parent Reassignment (Admin)",
       "item": [
         {
-          "name": "11.1 Get Eligible Parents for User",
+          "name": "11.1 Search & List Existing Retailers (with Current Distributor)",
           "request": {
             "method": "GET",
             "header": [
               {
                 "key": "Authorization",
-                "value": "Bearer {{access_token}}"
+                "value": "Bearer {{admin_token}}"
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/users/{{retailer_id}}/eligible-parents/",
+              "raw": "{{base_url}}/api/retailers/?search=",
               "host": [
                 "{{base_url}}"
               ],
               "path": [
                 "api",
-                "users",
+                "retailers",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "search",
+                  "value": "",
+                  "description": "Search by Retailer name, mobile number, or Retailer ID (e.g. 15 or RET-0015)"
+                }
+              ]
+            },
+            "description": "Step 1 of Retailer Transfer: Display all existing Retailers with search by name, mobile number, or Retailer ID. Each retailer record shows full store details and their current distributor details in parent and current_distributor."
+          }
+        },
+        {
+          "name": "11.2 Search Eligible Candidate Distributors for Retailer",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/retailers/{{retailer_id}}/eligible-parents/?role=DISTRIBUTOR&search=",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "retailers",
                 "{{retailer_id}}",
                 "eligible-parents",
                 ""
-              ]
-            },
-            "description": "Returns active users eligible to become this user parent, excluding subordinates and incompatible roles."
-          },
-          "response": []
-        },
-        {
-          "name": "11.2 Reassign Parent for User (Universal)",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              },
-              {
-                "key": "Authorization",
-                "value": "Bearer {{access_token}}"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n    \"new_parent_id\": {{new_parent_id}},\n    \"remarks\": \"Reassigned under Central Hub\",\n    \"reassign_customer_devices\": true\n}"
-            },
-            "url": {
-              "raw": "{{base_url}}/api/users/{{retailer_id}}/reassign-parent/",
-              "host": [
-                "{{base_url}}"
               ],
-              "path": [
-                "api",
-                "users",
-                "{{retailer_id}}",
-                "reassign-parent",
-                ""
+              "query": [
+                {
+                  "key": "role",
+                  "value": "DISTRIBUTOR",
+                  "description": "Filter by candidate role (e.g. DISTRIBUTOR)"
+                },
+                {
+                  "key": "search",
+                  "value": "",
+                  "description": "Search by Distributor name, mobile number, or Distributor ID"
+                }
               ]
             },
-            "description": "Super Admin reassigns parent user for any partner or customer with cycle detection and role validation."
-          },
-          "response": []
+            "description": "Step 2 of Retailer Transfer: Display available Distributor list with search by Distributor name, mobile number, or Distributor ID. Returns candidates and retailer target info."
+          }
         },
         {
-          "name": "11.3 Reassign Retailer Parent (Role Endpoint)",
+          "name": "11.3 Transfer Retailer Account to New Distributor (Role Endpoint)",
           "request": {
             "method": "POST",
             "header": [
               {
-                "key": "Content-Type",
-                "value": "application/json"
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
               },
               {
-                "key": "Authorization",
-                "value": "Bearer {{access_token}}"
+                "key": "Content-Type",
+                "value": "application/json"
               }
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n    \"new_parent_id\": {{new_parent_id}},\n    \"remarks\": \"Transferred to new distributor\"\n}"
+              "raw": "{\n  \"new_parent_id\": 9,\n  \"remarks\": \"Transferred retailer account from Distributor A to Distributor B\"\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/retailers/{{retailer_id}}/reassign-parent/",
@@ -2755,27 +2865,60 @@
                 ""
               ]
             },
-            "description": "Role action to reassign retailer parent to another distributor, super distributor, or super admin."
-          },
-          "response": []
+            "description": "Step 3 of Retailer Transfer: Admin reassigns the selected Retailer to the new Distributor. Returns success status, old_parent details, and new_parent details."
+          }
         },
         {
-          "name": "11.4 Reassign Customer Parent & Sync Devices",
+          "name": "11.4 Transfer Retailer Account (Universal User Endpoint)",
           "request": {
             "method": "POST",
             "header": [
               {
-                "key": "Content-Type",
-                "value": "application/json"
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
               },
               {
-                "key": "Authorization",
-                "value": "Bearer {{access_token}}"
+                "key": "Content-Type",
+                "value": "application/json"
               }
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n    \"new_parent_id\": {{retailer_id}},\n    \"reassign_customer_devices\": true,\n    \"remarks\": \"Customer transferred to another store\"\n}"
+              "raw": "{\n  \"new_parent_id\": 9,\n  \"remarks\": \"Transferred child user to new upline parent\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/users/{{retailer_id}}/reassign-parent/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "users",
+                "{{retailer_id}}",
+                "reassign-parent",
+                ""
+              ]
+            },
+            "description": "Universal endpoint allowing Admin to reassign any child user (Distributor, Sub-Distributor, Retailer, Customer) to a new eligible parent."
+          }
+        },
+        {
+          "name": "11.5 Reassign Customer Parent & Sync Devices",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{admin_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"new_parent_id\": 15,\n  \"reassign_customer_devices\": true,\n  \"remarks\": \"Reassign customer and customer devices to new retailer\"\n}"
             },
             "url": {
               "raw": "{{base_url}}/api/customers/{{customer_id}}/reassign-parent/",
@@ -2790,9 +2933,8 @@
                 ""
               ]
             },
-            "description": "Reassigns customer parent retailer and updates linked device retailer references."
-          },
-          "response": []
+            "description": "Reassigns customer account and automatically syncs customer registered devices under the new retailer."
+          }
         }
       ]
     },

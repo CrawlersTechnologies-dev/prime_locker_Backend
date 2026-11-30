@@ -410,3 +410,162 @@ class KeyBreakdownAndCustomerExclusionTests(TestCase):
         self.assertEqual(dash_resp.data['tv_keys_left'], 1)
 
 
+class KeyReclaimAndWalletSyncTests(TestCase):
+    def setUp(self):
+        self.super_admin = User.objects.create_superuser(
+            username='reclaim_superadmin',
+            email='reclaim_superadmin@test.com',
+            password='AdminPassword@123',
+            role='SUPER_ADMIN'
+        )
+        self.distributor_a = User.objects.create_user(
+            username='reclaim_dist_a',
+            first_name='Distributor',
+            last_name='Alpha',
+            business_name='Alpha Dist Corp',
+            mobile_number='9876543210',
+            email='dist_a@test.com',
+            password='Password@123',
+            role='DISTRIBUTOR',
+            parent=self.super_admin
+        )
+        self.distributor_b = User.objects.create_user(
+            username='reclaim_dist_b',
+            first_name='Distributor',
+            last_name='Beta',
+            business_name='Beta Dist Corp',
+            mobile_number='9876543211',
+            email='dist_b@test.com',
+            password='Password@123',
+            role='DISTRIBUTOR',
+            parent=self.super_admin
+        )
+        self.retailer = User.objects.create_user(
+            username='reclaim_retailer',
+            first_name='Retailer',
+            last_name='One',
+            business_name='Retailer One Store',
+            mobile_number='9876543222',
+            email='retailer_one@test.com',
+            password='Password@123',
+            role='RETAILER',
+            parent=self.distributor_a
+        )
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.super_admin)
+        self.dist_a_client = APIClient()
+        self.dist_a_client.force_authenticate(user=self.distributor_a)
+        self.dist_b_client = APIClient()
+        self.dist_b_client.force_authenticate(user=self.distributor_b)
+        self.ret_client = APIClient()
+        self.ret_client.force_authenticate(user=self.retailer)
+
+        # 1. Admin generates 20 DLC keys
+        self.admin_client.post('/api/keys/generate/', {
+            'prefix': 'DLC',
+            'device_type': 'DLC',
+            'quantity': 20
+        }, format='json')
+
+        # 2. Admin allocates 10 DLC keys to Distributor A
+        self.admin_client.post('/api/keys/allocate/', {
+            'target_user_id': self.distributor_a.id,
+            'device_type': 'DLC',
+            'quantity': 10
+        }, format='json')
+
+        # 3. Distributor A allocates 6 DLC keys to Retailer
+        self.dist_a_client.post('/api/keys/allocate/', {
+            'target_user_id': self.retailer.id,
+            'device_type': 'DLC',
+            'quantity': 6
+        }, format='json')
+
+    def test_distributor_can_reclaim_keys_from_own_retailer_with_wallet_sync(self):
+        """Distributor can reclaim unactivated keys originally allocated to their retailer."""
+        resp = self.dist_a_client.post('/api/keys/reclaim/', {
+            'target_user_id': self.retailer.id,
+            'device_type': 'DLC',
+            'quantity': 4,
+            'reason': 'Inventory rebalancing'
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data['success'])
+        self.assertTrue(resp.data['transaction_id'].startswith('TXN-REC-'))
+        self.assertEqual(resp.data['quantity'], 4)
+        self.assertEqual(resp.data['device_type'], 'DLC')
+
+        # Sender wallet (Distributor A) should now have 4 + 4 = 8 keys
+        sender_wallet = resp.data['sender_wallet']
+        self.assertEqual(sender_wallet['user_id'], self.distributor_a.id)
+        self.assertEqual(sender_wallet['total_available_keys'], 8)
+        self.assertEqual(sender_wallet['available_keys']['dlc_keys'], 8)
+
+        # Recipient wallet (Retailer) should now have 6 - 4 = 2 keys
+        recipient_wallet = resp.data['recipient_wallet']
+        self.assertEqual(recipient_wallet['user_id'], self.retailer.id)
+        self.assertEqual(recipient_wallet['total_available_keys'], 2)
+        self.assertEqual(recipient_wallet['available_keys']['dlc_keys'], 2)
+
+        # Database ownership check
+        dist_a_keys = DeviceKey.objects.filter(current_owner=self.distributor_a, status=KeyStatus.AVAILABLE).count()
+        self.assertEqual(dist_a_keys, 8)
+        ret_keys = DeviceKey.objects.filter(current_owner=self.retailer, status=KeyStatus.AVAILABLE).count()
+        self.assertEqual(ret_keys, 2)
+
+    def test_distributor_cannot_reclaim_more_keys_than_originally_allocated(self):
+        """Distributor cannot reclaim more keys than they originally transferred to the retailer."""
+        # Distributor A originally transferred 6 keys to Retailer. Requesting 7 must fail.
+        resp = self.dist_a_client.post('/api/keys/reclaim/', {
+            'target_user_id': self.retailer.id,
+            'device_type': 'DLC',
+            'quantity': 7,
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('only has 6 available DLC keys originally allocated by you', resp.data['detail'])
+
+    def test_distributor_cannot_reclaim_keys_from_unrelated_retailer(self):
+        """Distributor B cannot reclaim keys from Retailer (downline of Distributor A)."""
+        resp = self.dist_b_client.post('/api/keys/reclaim/', {
+            'target_user_id': self.retailer.id,
+            'device_type': 'DLC',
+            'quantity': 1,
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('within your own hierarchy', resp.data['detail'])
+
+    def test_admin_can_reclaim_keys_from_any_distributor(self):
+        """Super Admin can reclaim keys from any authorized distributor."""
+        resp = self.admin_client.post('/api/keys/reclaim/', {
+            'target_user_id': self.distributor_a.id,
+            'device_type': 'DLC',
+            'quantity': 2,
+            'reason': 'Admin recall'
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data['success'])
+        self.assertTrue(resp.data['transaction_id'].startswith('TXN-REC-'))
+        # Admin had 10 available, now 10 + 2 = 12
+        self.assertEqual(resp.data['sender_wallet']['total_available_keys'], 12)
+        # Distributor A had 4 available, now 4 - 2 = 2
+        self.assertEqual(resp.data['recipient_wallet']['total_available_keys'], 2)
+
+    def test_recipients_endpoint_search_and_reclaimable_count(self):
+        """Recipients endpoint returns search matches, parent details, and reclaimable keys count."""
+        # Query recipients as Distributor A
+        resp = self.dist_a_client.get('/api/keys/recipients/?role=RETAILER&search=reclaim_retailer')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIn('recipients', resp.data)
+        self.assertEqual(len(resp.data['recipients']), 1)
+        ret_info = resp.data['recipients'][0]
+        self.assertEqual(ret_info['id'], self.retailer.id)
+        self.assertEqual(ret_info['current_available_keys'], 6)
+        self.assertEqual(ret_info['reclaimable_keys_from_you'], 6)
+        self.assertEqual(ret_info['parent']['id'], self.distributor_a.id)
+
+
+

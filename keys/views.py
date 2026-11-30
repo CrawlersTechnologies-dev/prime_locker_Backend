@@ -310,6 +310,25 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
             sub_ids = [u.id for u in get_all_subordinates(user)]
             users_qs = User.objects.filter(id__in=sub_ids, role=selected_role, is_active=True)
 
+        search = request.query_params.get('search') or request.query_params.get('q')
+        if search:
+            search = search.strip()
+            search_q = (
+                models.Q(username__icontains=search) |
+                models.Q(first_name__icontains=search) |
+                models.Q(last_name__icontains=search) |
+                models.Q(mobile_number__icontains=search) |
+                models.Q(business_name__icontains=search)
+            )
+            if search.isdigit():
+                search_q |= models.Q(id=int(search))
+            else:
+                import re
+                nums = re.findall(r'\d+', search)
+                if nums:
+                    search_q |= models.Q(id=int(nums[0]))
+            users_qs = users_qs.filter(search_q)
+
         device_type = request.query_params.get('device_type')
         from django.db.models import Q
 
@@ -334,16 +353,45 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
             u_tv = u_breakdown.get('tv_keys', 0)
 
             name = f"{u.first_name} {u.last_name}".strip() or u.username
+
+            if user.role == 'SUPER_ADMIN':
+                reclaimable_count = u_breakdown.get('total', keys_count)
+            else:
+                reclaim_filter = models.Q(
+                    current_owner=u,
+                    status=KeyStatus.AVAILABLE,
+                    transactions__from_user=user,
+                    transactions__to_user=u,
+                    transactions__action=KeyAction.ALLOCATED
+                )
+                if device_type:
+                    reclaim_filter &= _get_device_type_q_filter(device_type)
+                reclaimable_count = DeviceKey.objects.filter(reclaim_filter).distinct().count()
+
+            parent_info = {
+                "id": u.parent.id,
+                "name": f"{u.parent.first_name} {u.parent.last_name}".strip() or u.parent.username,
+                "username": u.parent.username,
+                "role": u.parent.role,
+                "role_display": u.parent.get_role_display(),
+                "business_name": u.parent.business_name or "",
+                "mobile_number": u.parent.mobile_number or ""
+            } if u.parent else None
+
             data.append({
                 "id": u.id,
                 "name": name,
                 "username": u.username,
                 "role": u.role,
+                "role_display": u.get_role_display(),
                 "business_name": u.business_name,
                 "mobile_number": u.mobile_number,
                 "city": u.city,
                 "state": u.state,
+                "parent": parent_info,
+                "current_distributor": parent_info,
                 "current_available_keys": u_breakdown.get('total', keys_count),
+                "reclaimable_keys_from_you": reclaimable_count,
                 "dlc_keys": u_dlc,
                 "android_keys": u_and,
                 "mdm_keys": u_and,
@@ -364,7 +412,8 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
                 "total_keys_left": my_breakdown.get('total', my_dlc + my_and + my_ios + my_tv),
                 "available_keys": my_breakdown,
             },
-            "users": data
+            "users": data,
+            "recipients": data
         })
 
     @action(detail=False, methods=['post'])
@@ -477,8 +526,11 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
         """
         Unilateral Reclaim: Higher authorities have full access to retrieve unactivated keys
         from lower-tier users irrespective of reasons, and without requiring permission from the lower user.
-        - Super-Admin can reclaim keys from any user in the network.
-        - Super Distributors, Distributors, and Sub-Distributors can reclaim from their downline users.
+        - Super-Admin can reclaim keys from any user in the network (e.g. from authorized Distributors).
+        - Super Distributors, Distributors, and Sub-Distributors can reclaim from their downline users (e.g. Retailers).
+        - Validates the original transfer transaction for non-admin distributors so only keys originally
+          allocated by that distributor can be reclaimed.
+        - Synchronizes both sender and recipient wallets immediately and returns a transaction ID.
         """
         serializer = TransferKeysSerializer(data=request.data)
         if serializer.is_valid():
@@ -508,20 +560,41 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
                 }, status=status.HTTP_403_FORBIDDEN)
                 
             target_name = f"{target_user.first_name} {target_user.last_name}".strip() or target_user.username
-            reason = request.data.get('reason', '').strip()
+            reason = (request.data.get('reason') or serializer.validated_data.get('reference_note', '')).strip()
             dev_type_q = _get_device_type_q_filter(device_type)
             batch_id = uuid.uuid4()
+            transaction_id = f"TXN-REC-{str(batch_id)[:8].upper()}"
+
             with transaction.atomic():
-                q_filter = models.Q(current_owner=target_user, status=KeyStatus.AVAILABLE) & dev_type_q
-                available_keys = DeviceKey.objects.filter(q_filter)[:quantity]
-                
-                if len(available_keys) < quantity:
-                    return Response({
-                        "detail": f"Target user {target_user.username} only has {len(available_keys)} available {device_type} keys to reclaim."
-                    }, status=status.HTTP_400_BAD_REQUEST)
+                # Validate original transfer transaction:
+                # If non-super-admin distributor, only keys allocated by request.user to target_user can be reclaimed
+                if request.user.role != 'SUPER_ADMIN':
+                    q_filter = models.Q(
+                        current_owner=target_user,
+                        status=KeyStatus.AVAILABLE,
+                        transactions__from_user=request.user,
+                        transactions__to_user=target_user,
+                        transactions__action=KeyAction.ALLOCATED
+                    ) & dev_type_q
+                    available_keys = list(DeviceKey.objects.filter(q_filter).distinct()[:quantity])
+                    
+                    if len(available_keys) < quantity:
+                        return Response({
+                            "detail": f"Target user {target_user.username} only has {len(available_keys)} available {device_type} keys originally allocated by you (requested {quantity})."
+                        }, status=status.HTTP_400_BAD_REQUEST)
+                else:
+                    # Super Admin can reclaim from any distributor / authorized downline user
+                    q_filter = models.Q(current_owner=target_user, status=KeyStatus.AVAILABLE) & dev_type_q
+                    available_keys = list(DeviceKey.objects.filter(q_filter).distinct()[:quantity])
+                    
+                    if len(available_keys) < quantity:
+                        return Response({
+                            "detail": f"Target user {target_user.username} only has {len(available_keys)} available {device_type} keys to reclaim (requested {quantity})."
+                        }, status=status.HTTP_400_BAD_REQUEST)
                 
                 key_ids = [k.id for k in available_keys]
                 
+                # Deduct keys from recipient wallet and credit back to sender wallet
                 DeviceKey.objects.filter(id__in=key_ids).update(current_owner=request.user)
                 
                 transactions = [
@@ -536,31 +609,74 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
                 ]
                 KeyTransaction.objects.bulk_create(transactions)
 
-            your_total = DeviceKey.objects.filter(
-                models.Q(current_owner=request.user, status=KeyStatus.AVAILABLE) & dev_type_q
-            ).count()
+            # Instantly synchronize both wallet balances
+            from .services import get_user_available_keys_breakdown
+            sender_breakdown = get_user_available_keys_breakdown(request.user) or {}
+            recipient_breakdown = get_user_available_keys_breakdown(target_user) or {}
+            sender_total = sender_breakdown.get('total', 0)
+            recipient_total = recipient_breakdown.get('total', 0)
 
             AuditLog.objects.create(
                 user=request.user,
                 action="RECLAIMED_KEYS",
                 ip_address=get_client_ip(request),
                 details={
+                    "transaction_id": transaction_id,
+                    "batch_id": str(batch_id),
                     "reclaimed_from": target_user.username,
                     "quantity": quantity,
                     "device_type": device_type,
                     "reason": reason
                 }
             )
+
+            # Send in-app notification to the target user
+            try:
+                from accounts.models import Notification, NotificationType
+                Notification.objects.create(
+                    recipient=target_user,
+                    sender=request.user,
+                    title="Keys Reclaimed",
+                    message=f"{quantity} {device_type} key(s) have been reclaimed by {request.user.get_role_display()} '{request.user.get_full_name() or request.user.username}'. Transaction ID: {transaction_id}.",
+                    notification_type=NotificationType.SYSTEM
+                )
+            except Exception:
+                pass
                 
             return Response({
+                "success": True,
                 "message": f"Successfully reclaimed {quantity} {device_type} keys from {target_name} ({target_user.role}).",
+                "transaction_id": transaction_id,
+                "batch_id": str(batch_id),
+                "quantity": quantity,
+                "device_type": device_type,
                 "reclaimed_from": {
                     "id": target_user.id,
                     "name": target_name,
-                    "role": target_user.role
+                    "username": target_user.username,
+                    "role": target_user.role,
+                    "business_name": target_user.business_name,
+                    "mobile_number": target_user.mobile_number,
                 },
-                "your_total_available_keys": your_total
+                "sender_wallet": {
+                    "user_id": request.user.id,
+                    "username": request.user.username,
+                    "role": request.user.role,
+                    "total_available_keys": sender_total,
+                    "available_keys": sender_breakdown,
+                },
+                "recipient_wallet": {
+                    "user_id": target_user.id,
+                    "username": target_user.username,
+                    "role": target_user.role,
+                    "total_available_keys": recipient_total,
+                    "available_keys": recipient_breakdown,
+                },
+                "your_total_available_keys": sender_total,
+                "reclaimed_keys": [k.key_string for k in available_keys],
             })
+            
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
             
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 

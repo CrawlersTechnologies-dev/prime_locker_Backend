@@ -2282,6 +2282,105 @@ class AdminReassignParentTests(TestCase):
         self.assertEqual(resp_bad.status_code, status.HTTP_400_BAD_REQUEST)
 
 
+class RetailerAccountTransferWorkflowTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username='transfer_admin',
+            email='admin@transfer.com',
+            password='AdminPassword@123',
+            role='SUPER_ADMIN'
+        )
+        self.dist_a = User.objects.create_user(
+            username='dist_alpha',
+            first_name='Distributor',
+            last_name='Alpha',
+            business_name='Alpha Enterprises',
+            mobile_number='9876543111',
+            email='alpha@dist.com',
+            password='DistPassword@123',
+            role='DISTRIBUTOR',
+            parent=self.admin
+        )
+        self.dist_b = User.objects.create_user(
+            username='dist_beta',
+            first_name='Distributor',
+            last_name='Beta',
+            business_name='Beta Enterprises',
+            mobile_number='9876543222',
+            email='beta@dist.com',
+            password='DistPassword@123',
+            role='DISTRIBUTOR',
+            parent=self.admin
+        )
+        self.retailer = User.objects.create_user(
+            username='transfer_retailer',
+            first_name='Retailer',
+            last_name='Omega',
+            business_name='Omega Mobile Store',
+            mobile_number='9876543333',
+            email='omega@ret.com',
+            password='RetPassword@123',
+            role='RETAILER',
+            parent=self.dist_a
+        )
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.admin)
+
+    def test_search_existing_retailer_and_view_current_distributor(self):
+        """Admin searches existing retailers by name, mobile, or ID, displaying current distributor."""
+        # 1. Search by name
+        resp = self.admin_client.get('/api/retailers/?search=Omega')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.data.get('results', resp.data)
+        self.assertEqual(len(results), 1)
+        ret_data = results[0]
+        self.assertEqual(ret_data['id'], self.retailer.id)
+        self.assertEqual(ret_data['parent']['id'], self.dist_a.id)
+        self.assertEqual(ret_data['current_distributor']['id'], self.dist_a.id)
+
+        # 2. Search by mobile number
+        resp_mobile = self.admin_client.get('/api/retailers/?search=9876543333')
+        self.assertEqual(resp_mobile.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp_mobile.data.get('results', resp_mobile.data)), 1)
+
+        # 3. Search by Retailer ID
+        resp_id = self.admin_client.get(f'/api/retailers/?search={self.retailer.id}')
+        self.assertEqual(resp_id.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp_id.data.get('results', resp_id.data)), 1)
+
+    def test_select_new_distributor_with_eligible_parents_search(self):
+        """Admin queries eligible distributor candidates for the retailer with search filter."""
+        # Search candidate distributors for the retailer
+        resp = self.admin_client.get(f'/api/retailers/{self.retailer.id}/eligible-parents/?search=Beta&role=DISTRIBUTOR')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        candidates = resp.data['eligible_parents']
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]['id'], self.dist_b.id)
+        self.assertEqual(candidates[0]['role'], 'DISTRIBUTOR')
+
+        # Target user details returned with current distributor
+        target_user = resp.data['target_user']
+        self.assertEqual(target_user['id'], self.retailer.id)
+        self.assertEqual(target_user['current_distributor']['id'], self.dist_a.id)
+
+    def test_transfer_retailer_from_distributor_a_to_distributor_b(self):
+        """Admin successfully reassigns retailer from Distributor A to Distributor B."""
+        reassign_resp = self.admin_client.post(f'/api/retailers/{self.retailer.id}/reassign-parent/', {
+            'new_parent_id': self.dist_b.id,
+            'remarks': 'Transferred store account from Distributor Alpha to Distributor Beta'
+        }, format='json')
+
+        self.assertEqual(reassign_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(reassign_resp.data['success'])
+        self.assertEqual(reassign_resp.data['old_parent']['id'], self.dist_a.id)
+        self.assertEqual(reassign_resp.data['new_parent']['id'], self.dist_b.id)
+
+        # Reload retailer from database
+        self.retailer.refresh_from_db()
+        self.assertEqual(self.retailer.parent, self.dist_b)
+
+
+
 
 
 

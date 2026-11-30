@@ -198,11 +198,18 @@ def execute_parent_reassignment(target_user, new_parent_id, requesting_user, req
     return True, data, status.HTTP_200_OK
 
 
-def get_eligible_parents_for_user(target_user):
+def get_eligible_parents_for_user(target_user, search=None, role=None):
     from accounts.models import Role
-    allowed_roles = ALLOWED_PARENT_ROLES.get(target_user.role, [])
+    allowed_roles = list(ALLOWED_PARENT_ROLES.get(target_user.role, []))
     if not allowed_roles:
         return []
+
+    if role:
+        role_upper = str(role).strip().upper()
+        if role_upper in allowed_roles:
+            allowed_roles = [role_upper]
+        else:
+            return []
 
     # Get downstream subordinates to exclude
     subordinate_ids = set(u.id for u in target_user.get_all_subordinates())
@@ -211,7 +218,28 @@ def get_eligible_parents_for_user(target_user):
     candidates = User.objects.filter(
         role__in=allowed_roles,
         is_active=True
-    ).exclude(id__in=subordinate_ids).order_by('role', 'username')
+    ).exclude(id__in=subordinate_ids)
+
+    if search:
+        from django.db.models import Q
+        import re
+        search_str = str(search).strip()
+        search_q = (
+            Q(username__icontains=search_str) |
+            Q(first_name__icontains=search_str) |
+            Q(last_name__icontains=search_str) |
+            Q(business_name__icontains=search_str) |
+            Q(mobile_number__icontains=search_str)
+        )
+        if search_str.isdigit():
+            search_q |= Q(id=int(search_str))
+        else:
+            nums = re.findall(r'\d+', search_str)
+            if nums:
+                search_q |= Q(id=int(nums[0]))
+        candidates = candidates.filter(search_q)
+
+    candidates = candidates.order_by('role', 'username')
 
     result = []
     for c in candidates:
@@ -386,14 +414,23 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
         search = self.request.query_params.get('search')
         if search:
             from django.db.models import Q
-            queryset = queryset.filter(
-                Q(username__icontains=search) |
-                Q(first_name__icontains=search) |
-                Q(last_name__icontains=search) |
-                Q(email__icontains=search) |
-                Q(mobile_number__icontains=search) |
-                Q(business_name__icontains=search)
+            import re
+            search_str = str(search).strip()
+            search_q = (
+                Q(username__icontains=search_str) |
+                Q(first_name__icontains=search_str) |
+                Q(last_name__icontains=search_str) |
+                Q(email__icontains=search_str) |
+                Q(mobile_number__icontains=search_str) |
+                Q(business_name__icontains=search_str)
             )
+            if search_str.isdigit():
+                search_q |= Q(id=int(search_str))
+            else:
+                nums = re.findall(r'\d+', search_str)
+                if nums:
+                    search_q |= Q(id=int(nums[0]))
+            queryset = queryset.filter(search_q)
 
         ordering_param = self.request.query_params.get('ordering')
         if ordering_param:
@@ -489,7 +526,8 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
         """
         Admin or Upline resets a partner's password (e.g. POST /api/retailers/{id}/reset-password/).
         """
-        partner = self.get_object()
+        from rest_framework.generics import get_object_or_404
+        partner = get_object_or_404(User.objects.filter(role=self.target_role), pk=pk)
         return self._do_partner_password_reset(partner, request)
 
     @action(detail=True, methods=['post'], url_path='transfer-role')
@@ -502,7 +540,8 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
             "remarks": "Promoted to Sub Distributor" // optional
         }
         """
-        target_user = self.get_object()
+        from rest_framework.generics import get_object_or_404
+        target_user = get_object_or_404(User.objects.filter(role=self.target_role), pk=pk)
         return self._do_partner_role_transfer(target_user, request)
 
     @action(detail=True, methods=['post'], url_path='reassign-parent')
@@ -515,7 +554,8 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
             "reassign_customer_devices": true // optional (default true for customers)
         }
         """
-        target_user = self.get_object()
+        from rest_framework.generics import get_object_or_404
+        target_user = get_object_or_404(User.objects.filter(role=self.target_role), pk=pk)
         new_parent_id = request.data.get('new_parent_id') or request.data.get('parent_id') or request.data.get('parent')
         remarks = request.data.get('remarks', '')
         reassign_devices = request.data.get('reassign_customer_devices', True)
@@ -531,13 +571,42 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
     def eligible_parents(self, request, pk=None):
         """
         Returns list of eligible parents for this user (e.g. GET /api/retailers/{id}/eligible-parents/).
+        Supports ?search= and ?role= filtering.
         """
-        target_user = self.get_object()
-        parents = get_eligible_parents_for_user(target_user)
+        from rest_framework.generics import get_object_or_404
+        target_user = get_object_or_404(User.objects.filter(role=self.target_role), pk=pk)
+        search = request.query_params.get('search') or request.query_params.get('q')
+        role = request.query_params.get('role')
+        parents = get_eligible_parents_for_user(target_user, search=search, role=role)
+        parent_obj = target_user.parent
+        parent_summary = {
+            "id": parent_obj.id,
+            "username": parent_obj.username,
+            "name": f"{parent_obj.first_name} {parent_obj.last_name}".strip() or parent_obj.username,
+            "role": parent_obj.role,
+            "role_display": parent_obj.get_role_display(),
+            "business_name": parent_obj.business_name or "",
+            "mobile_number": parent_obj.mobile_number or ""
+        } if parent_obj else None
+
+        target_name = f"{target_user.first_name} {target_user.last_name}".strip() or target_user.username
         return Response({
+            "target_user": {
+                "id": target_user.id,
+                "username": target_user.username,
+                "role": target_user.role,
+                "role_display": target_user.get_role_display(),
+                "name": target_name,
+                "business_name": target_user.business_name or "",
+                "mobile_number": target_user.mobile_number or "",
+                "current_parent": parent_summary,
+                "current_distributor": parent_summary
+            },
             "user_id": target_user.id,
             "username": target_user.username,
             "role": target_user.role,
+            "current_parent": parent_summary,
+            "current_distributor": parent_summary,
             "count": len(parents),
             "eligible_parents": parents
         })
@@ -3957,11 +4026,38 @@ class UserParentReassignView(APIView):
         except User.DoesNotExist:
             return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        parents = get_eligible_parents_for_user(target_user)
+        search = request.query_params.get('search') or request.query_params.get('q')
+        role = request.query_params.get('role')
+        parents = get_eligible_parents_for_user(target_user, search=search, role=role)
+        parent_obj = target_user.parent
+        parent_summary = {
+            "id": parent_obj.id,
+            "username": parent_obj.username,
+            "name": f"{parent_obj.first_name} {parent_obj.last_name}".strip() or parent_obj.username,
+            "role": parent_obj.role,
+            "role_display": parent_obj.get_role_display(),
+            "business_name": parent_obj.business_name or "",
+            "mobile_number": parent_obj.mobile_number or ""
+        } if parent_obj else None
+
+        target_name = f"{target_user.first_name} {target_user.last_name}".strip() or target_user.username
         return Response({
+            "target_user": {
+                "id": target_user.id,
+                "username": target_user.username,
+                "role": target_user.role,
+                "role_display": target_user.get_role_display(),
+                "name": target_name,
+                "business_name": target_user.business_name or "",
+                "mobile_number": target_user.mobile_number or "",
+                "current_parent": parent_summary,
+                "current_distributor": parent_summary
+            },
             "user_id": target_user.id,
             "username": target_user.username,
             "role": target_user.role,
+            "current_parent": parent_summary,
+            "current_distributor": parent_summary,
             "count": len(parents),
             "eligible_parents": parents
         })

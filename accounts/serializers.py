@@ -113,12 +113,17 @@ class UserSerializer(serializers.ModelSerializer):
             if not parent_name:
                 parent_name = instance.parent.username
             
-            representation['parent'] = {
+            parent_details = {
                 'id': instance.parent.id,
+                'username': instance.parent.username,
                 'name': parent_name,
                 'role': instance.parent.role,
-                'business_name': instance.parent.business_name
+                'role_display': instance.parent.get_role_display(),
+                'business_name': instance.parent.business_name or '',
+                'mobile_number': instance.parent.mobile_number or ''
             }
+            representation['parent'] = parent_details
+            representation['current_distributor'] = parent_details
         if instance.role != 'CUSTOMER':
             from keys.services import get_user_available_keys_breakdown
             by_type = get_user_available_keys_breakdown(instance)
@@ -283,12 +288,17 @@ class SuperDistributorSerializer(serializers.ModelSerializer):
             if not parent_name:
                 parent_name = instance.parent.username
             
-            representation['parent'] = {
+            parent_details = {
                 'id': instance.parent.id,
+                'username': instance.parent.username,
                 'name': parent_name,
                 'role': instance.parent.role,
-                'business_name': instance.parent.business_name
+                'role_display': instance.parent.get_role_display(),
+                'business_name': instance.parent.business_name or '',
+                'mobile_number': instance.parent.mobile_number or ''
             }
+            representation['parent'] = parent_details
+            representation['current_distributor'] = parent_details
 
         # Available keys per device type & total (all roles except CUSTOMER)
         from keys.models import DeviceKey, KeyStatus, KeyTransaction, KeyAction
