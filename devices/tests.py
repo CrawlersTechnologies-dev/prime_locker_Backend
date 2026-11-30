@@ -387,6 +387,123 @@ class DevicesBackendTests(TestCase):
         dev.refresh_from_db()
         self.assertEqual(dev.status, DeviceLockStatus.ACTIVE)
 
+    def test_normal_code_reuse_unlimited(self):
+        """Under normal operation (no reset), the same offline code can be used multiple times"""
+        dev = Device.objects.create(
+            customer=self.customer,
+            retailer=self.retailer,
+            imei='352099008888001',
+            brand='XIAOMI',
+            model='Redmi Note 13',
+            status=DeviceLockStatus.LOCKED,
+            is_activated=True,
+            offline_unlock_code='654321'
+        )
+
+        # First unlock
+        res1 = self.client.post(f'/api/devices/{dev.id}/verify-offline-code/', {'code': '654321', 'unlock_device': True})
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        dev.refresh_from_db()
+        self.assertEqual(dev.status, DeviceLockStatus.ACTIVE)
+
+        # Device locks again
+        dev.status = DeviceLockStatus.LOCKED
+        dev.save()
+
+        # Second unlock using the exact SAME code succeeds without requiring approval
+        res2 = self.client.post(f'/api/devices/{dev.id}/verify-offline-code/', {'code': '654321', 'unlock_device': True})
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        dev.refresh_from_db()
+        self.assertEqual(dev.status, DeviceLockStatus.ACTIVE)
+
+    def test_code_reuse_blocked_after_phone_reset_until_admin_approval(self):
+        """When phone reset is detected, code reuse is blocked with 403 until Admin approves request"""
+        dev = Device.objects.create(
+            customer=self.customer,
+            retailer=self.retailer,
+            imei='352099008888002',
+            brand='SAMSUNG',
+            model='Galaxy A15',
+            status=DeviceLockStatus.LOCKED,
+            is_activated=True,
+            offline_unlock_code='112233'
+        )
+
+        # Flag device as reset (e.g. customer factory reset device)
+        dev.phone_reset_detected = True
+        dev.save()
+
+        # 1. Attempt to unlock with same code fails with 403 Forbidden
+        fail_res = self.client.post(f'/api/devices/{dev.id}/verify-offline-code/', {'code': '112233', 'unlock_device': True})
+        self.assertEqual(fail_res.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(fail_res.data.get('phone_reset_detected'))
+        self.assertTrue(fail_res.data.get('requires_admin_approval'))
+
+        # Also direct endpoint blocks
+        direct_fail = self.client.post('/api/devices/verify-offline-code/', {'imei': dev.imei, 'code': '112233', 'unlock_device': True})
+        self.assertEqual(direct_fail.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Retailer requests code reuse
+        req_res = self.client.post(f'/api/devices/{dev.id}/request-code-reuse/', {
+            'reason': 'Customer factory reset phone, requesting admin authorization to unlock.'
+        })
+        self.assertEqual(req_res.status_code, status.HTTP_201_CREATED)
+        request_id = req_res.data['request']['id']
+
+        # 3. Super Admin logs in and views pending requests
+        admin_user = User.objects.create_superuser('code_admin_suite', 'code_admin@test.com', 'AdminPass@123')
+        self.client.force_authenticate(user=admin_user)
+        list_res = self.client.get('/api/code-reuse-requests/?status=PENDING')
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        items = list_res.data.get('results', list_res.data) if isinstance(list_res.data, dict) else list_res.data
+        self.assertTrue(any(r['id'] == request_id for r in items))
+
+        # 4. Super Admin approves request
+        app_res = self.client.post(f'/api/code-reuse-requests/{request_id}/approve/')
+        self.assertEqual(app_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(app_res.data['request']['status'], 'APPROVED')
+
+        dev.refresh_from_db()
+        self.assertTrue(dev.phone_reset_approved)
+
+        # 5. Now entering the same code unlocks successfully!
+        self.client.force_authenticate(user=self.retailer)
+        success_res = self.client.post(f'/api/devices/{dev.id}/verify-offline-code/', {'code': '112233', 'unlock_device': True})
+        self.assertEqual(success_res.status_code, status.HTTP_200_OK)
+        dev.refresh_from_db()
+        self.assertEqual(dev.status, DeviceLockStatus.ACTIVE)
+        self.assertFalse(dev.phone_reset_detected)  # Reset lock cleared
+
+    def test_admin_rejects_code_reuse_request(self):
+        """Admin can reject a code reuse request; code remains blocked"""
+        dev = Device.objects.create(
+            customer=self.customer,
+            retailer=self.retailer,
+            imei='352099008888003',
+            brand='REALME',
+            model='11 Pro',
+            status=DeviceLockStatus.LOCKED,
+            is_activated=True,
+            phone_reset_detected=True,
+            offline_unlock_code='998877'
+        )
+
+        req_res = self.client.post(f'/api/devices/{dev.id}/request-code-reuse/', {'reason': 'Wiped phone'})
+        self.assertEqual(req_res.status_code, status.HTTP_201_CREATED)
+        req_id = req_res.data['request']['id']
+
+        admin_user = User.objects.create_superuser('code_admin_rej', 'code_admin_rej@test.com', 'AdminPass@123')
+        self.client.force_authenticate(user=admin_user)
+        rej_res = self.client.post(f'/api/code-reuse-requests/{req_id}/reject/', {'reason': 'Payment default'})
+        self.assertEqual(rej_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(rej_res.data['request']['status'], 'REJECTED')
+
+        # Code reuse remains blocked
+        self.client.force_authenticate(user=self.retailer)
+        still_blocked = self.client.post(f'/api/devices/{dev.id}/verify-offline-code/', {'code': '998877', 'unlock_device': True})
+        self.assertEqual(still_blocked.status_code, status.HTTP_403_FORBIDDEN)
+
+
     @override_settings(PARTNER_MDM_SIMULATION=True)
     def test_partner_mdm_offline_code_dynamic_fetch(self):
         """Tests Partner MDM device dynamically retrieves 10-minute offline code"""

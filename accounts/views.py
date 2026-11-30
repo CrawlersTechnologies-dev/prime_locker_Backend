@@ -3464,9 +3464,23 @@ class DeviceActivateAuthView(APIView):
             device = customer.registered_devices.first()
 
         if device:
+            # Check if this physical device was already activated in the past (indicating phone reset / re-provisioning)
+            was_previously_activated = bool(device.is_activated and device.activated_at)
+            explicit_reset = bool(
+                request.data.get('is_reset') or 
+                request.data.get('phone_reset') or 
+                request.data.get('factory_reset')
+            )
+            if was_previously_activated or explicit_reset:
+                device.phone_reset_detected = True
+                device.phone_reset_detected_at = timezone.now()
+                device.phone_reset_approved = False
+                device.status = DeviceLockStatus.LOCKED
+
             device.is_activated = True
-            device.activated_at = timezone.now()
-            if device.status == DeviceLockStatus.INACTIVE:
+            if not device.activated_at:
+                device.activated_at = timezone.now()
+            if device.status == DeviceLockStatus.INACTIVE and not getattr(device, 'phone_reset_detected', False):
                 device.status = DeviceLockStatus.ACTIVE
             if fcm_token:
                 device.fcm_token = fcm_token

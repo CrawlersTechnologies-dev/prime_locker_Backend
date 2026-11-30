@@ -15,7 +15,8 @@ from .models import (
     AppType,
     InstallationVideo,
     VideoCategory,
-    VideoSourceType
+    VideoSourceType,
+    CodeReuseRequest,
 )
 from .imei_lookup import lookup_imei
 from keys.models import DeviceKey, KeyStatus, KeyAction, KeyTransaction
@@ -84,6 +85,10 @@ class DeviceSerializer(serializers.ModelSerializer):
             'offline_unlock_code',
             'offline_code_expires_at',
             'offline_code_expiry_type',
+            'phone_reset_detected',
+            'phone_reset_detected_at',
+            'phone_reset_approved',
+            'phone_reset_approved_at',
             'lock_provider',
             'provider_device_id',
             'provider_status',
@@ -537,5 +542,55 @@ class InstallationVideoSerializer(serializers.ModelSerializer):
         if source_type == VideoSourceType.FILE and not video_file and not (self.instance and self.instance.video_file):
             raise serializers.ValidationError({"video_file": "Video file is required when source type is FILE."})
         return attrs
+
+
+class CodeReuseRequestSerializer(serializers.ModelSerializer):
+    device_imei = serializers.CharField(source='device.imei', read_only=True)
+    device_name = serializers.CharField(source='device.device_name', read_only=True)
+    customer_name = serializers.SerializerMethodField(read_only=True)
+    retailer_name = serializers.SerializerMethodField(read_only=True)
+    resolved_by_name = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = CodeReuseRequest
+        fields = [
+            'id',
+            'device',
+            'device_imei',
+            'device_name',
+            'retailer',
+            'retailer_name',
+            'customer_name',
+            'code',
+            'reason',
+            'status',
+            'resolved_by',
+            'resolved_by_name',
+            'resolved_at',
+            'rejection_reason',
+            'created_at',
+            'updated_at'
+        ]
+        read_only_fields = ['id', 'status', 'resolved_by', 'resolved_at', 'created_at', 'updated_at']
+
+    def get_customer_name(self, obj):
+        if obj.device and obj.device.customer:
+            c = obj.device.customer
+            name = f"{c.first_name} {c.last_name}".strip()
+            return name or c.username
+        return None
+
+    def get_retailer_name(self, obj):
+        if obj.retailer:
+            name = f"{obj.retailer.first_name} {obj.retailer.last_name}".strip()
+            return obj.retailer.business_name or name or obj.retailer.username
+        return None
+
+    def get_resolved_by_name(self, obj):
+        if obj.resolved_by:
+            name = f"{obj.resolved_by.first_name} {obj.resolved_by.last_name}".strip()
+            return name or obj.resolved_by.username
+        return None
+
 
 

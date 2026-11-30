@@ -221,6 +221,26 @@ class Device(models.Model):
     offline_code_expires_at = models.DateTimeField(null=True, blank=True)
     offline_code_expiry_type = models.CharField(max_length=30, blank=True, null=True)
 
+    # Phone Reset Detection & Admin Code Reuse Authorization
+    phone_reset_detected = models.BooleanField(
+        default=False, 
+        db_index=True, 
+        help_text="True if a factory reset, wipe, or re-activation was detected on this device"
+    )
+    phone_reset_detected_at = models.DateTimeField(null=True, blank=True)
+    phone_reset_approved = models.BooleanField(
+        default=False, 
+        help_text="True once Admin approves offline code reuse following a phone reset"
+    )
+    phone_reset_approved_at = models.DateTimeField(null=True, blank=True)
+    phone_reset_approved_by = models.ForeignKey(
+        User, 
+        null=True, 
+        blank=True, 
+        on_delete=models.SET_NULL, 
+        related_name='approved_reset_devices'
+    )
+
     # Lock Provider & Third-Party Integration (Section B)
     lock_provider = models.CharField(
         max_length=30, 
@@ -486,5 +506,46 @@ class InstallationVideo(models.Model):
         if self.source_type == VideoSourceType.FILE and self.video_file:
             return self.video_file.url
         return self.video_url or (self.video_file.url if self.video_file else '')
+
+
+class CodeReuseRequestStatus(models.TextChoices):
+    PENDING = 'PENDING', 'Pending Admin Approval'
+    APPROVED = 'APPROVED', 'Approved by Admin'
+    REJECTED = 'REJECTED', 'Rejected by Admin'
+
+
+class CodeReuseRequest(models.Model):
+    """
+    Tracks Retailer requests to Super Admin to re-authorize using an existing
+    offline unlock code on a device after a phone reset/factory wipe has been detected.
+    """
+    device = models.ForeignKey(Device, on_delete=models.CASCADE, related_name='code_reuse_requests')
+    retailer = models.ForeignKey(User, on_delete=models.CASCADE, related_name='code_reuse_requests')
+    code = models.CharField(max_length=16, blank=True, null=True, help_text="Offline code to be re-authorized")
+    reason = models.TextField(blank=True, default='', help_text="Reason for code reuse after reset")
+    status = models.CharField(
+        max_length=20, 
+        choices=CodeReuseRequestStatus.choices, 
+        default=CodeReuseRequestStatus.PENDING,
+        db_index=True
+    )
+    resolved_by = models.ForeignKey(
+        User, 
+        null=True, 
+        blank=True, 
+        on_delete=models.SET_NULL, 
+        related_name='resolved_code_reuse_requests'
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"CodeReuseRequest #{self.id} for {self.device.imei} ({self.status})"
+
 
 

@@ -2853,6 +2853,177 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "13. Offline Code Reuse & Phone Reset Approval (Admin)",
+      "item": [
+        {
+          "name": "13.1 Retailer Request Code Reuse (After Phone Reset)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Customer factory reset device, requesting admin authorization to reuse offline unlock code.\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/devices/{{device_id}}/request-code-reuse/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "devices",
+                "{{device_id}}",
+                "request-code-reuse",
+                ""
+              ]
+            },
+            "description": "Retailer submits a request to Admin to re-authorize using an offline unlock code after customer factory reset phone."
+          }
+        },
+        {
+          "name": "13.2 Admin List Pending Code Reuse Requests",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/code-reuse-requests/?status=PENDING",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "code-reuse-requests",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "status",
+                  "value": "PENDING"
+                }
+              ]
+            },
+            "description": "Super Admin or Operations Staff retrieves pending code reuse requests."
+          }
+        },
+        {
+          "name": "13.3 Super Admin Approve Code Reuse Request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/code-reuse-requests/{{request_id}}/approve/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "code-reuse-requests",
+                "{{request_id}}",
+                "approve",
+                ""
+              ]
+            },
+            "description": "Admin approves code reuse for reset device. Unlocks authorization for offline code verification."
+          }
+        },
+        {
+          "name": "13.4 Super Admin Reject Code Reuse Request",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Customer payment overdue; device must remain locked.\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/code-reuse-requests/{{request_id}}/reject/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "code-reuse-requests",
+                "{{request_id}}",
+                "reject",
+                ""
+              ]
+            },
+            "description": "Admin rejects code reuse request with reason."
+          }
+        },
+        {
+          "name": "13.5 Flag Device Phone Reset Manually (Store / Admin)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/devices/{{device_id}}/flag-reset/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "devices",
+                "{{device_id}}",
+                "flag-reset",
+                ""
+              ]
+            },
+            "description": "Marks device as reset, locking offline code reuse until Admin approves."
+          }
+        }
+      ]
     }
   ]
 }

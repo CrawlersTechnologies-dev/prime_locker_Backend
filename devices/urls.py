@@ -11,11 +11,13 @@ from .views import (
     ApprovedDeviceTACViewSet,
     InstallationVideoViewSet,
     RetailerEnrollmentQRsView,
-    VerifyOfflineCodeView
+    VerifyOfflineCodeView,
+    CodeReuseRequestViewSet
 )
 
 router = DefaultRouter()
 router.register(r'devices', DeviceViewSet, basename='devices')
+router.register(r'code-reuse-requests', CodeReuseRequestViewSet, basename='code-reuse-requests')
 router.register(r'app-versions', AppVersionViewSet, basename='app-versions')
 router.register(r'lock-messages', LockMessageTemplateViewSet, basename='lock-messages')
 router.register(r'tac-list', ApprovedDeviceTACViewSet, basename='tac-list')

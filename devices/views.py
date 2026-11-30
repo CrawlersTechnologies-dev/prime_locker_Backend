@@ -21,7 +21,9 @@ from .models import (
     CommandStatus,
     AppType,
     InstallationVideo,
-    VideoCategory
+    VideoCategory,
+    CodeReuseRequest,
+    CodeReuseRequestStatus
 )
 from .serializers import (
     DeviceSerializer,
@@ -29,7 +31,8 @@ from .serializers import (
     DeviceLocationLogSerializer,
     AppVersionSerializer,
     DeviceHeartbeatSerializer,
-    InstallationVideoSerializer
+    InstallationVideoSerializer,
+    CodeReuseRequestSerializer
 )
 from .imei_lookup import lookup_imei
 from accounts.models import User, AuditLog
@@ -943,13 +946,30 @@ class DeviceViewSet(viewsets.ModelViewSet):
                     "is_expired": True
                 }, status=status.HTTP_400_BAD_REQUEST)
 
+        # Check phone reset protection: If reset was detected, Admin approval is required to reuse code
+        if getattr(device, 'phone_reset_detected', False) and not getattr(device, 'phone_reset_approved', False):
+            return Response({
+                "success": False,
+                "valid": False,
+                "device_id": device.id,
+                "imei": device.imei,
+                "phone_reset_detected": True,
+                "requires_admin_approval": True,
+                "error": "A phone reset was detected on this device. Admin approval is required before this offline unlock code can be reused."
+            }, status=status.HTTP_403_FORBIDDEN)
+
         should_unlock = request.data.get('unlock_device') or request.data.get('auto_unlock')
         if isinstance(should_unlock, str):
             should_unlock = should_unlock.lower() in ('true', '1', 'yes')
 
         if should_unlock and device.status == DeviceLockStatus.LOCKED:
             device.status = DeviceLockStatus.ACTIVE
-            device.save(update_fields=['status'])
+            update_fields = ['status']
+            if getattr(device, 'phone_reset_detected', False):
+                device.phone_reset_detected = False
+                device.phone_reset_approved = False
+                update_fields.extend(['phone_reset_detected', 'phone_reset_approved'])
+            device.save(update_fields=update_fields)
             self._create_command(device, CommandType.UNLOCK)
             if device.emi_contract:
                 device.emi_contract.status = EMIContractStatus.ACTIVE
@@ -975,6 +995,92 @@ class DeviceViewSet(viewsets.ModelViewSet):
             "is_master_code": is_master_match,
             "message": "Offline unlock code is valid." + (" Device has been unlocked." if should_unlock else "")
         })
+
+    @action(detail=True, methods=['post'], url_path='flag-reset')
+    def flag_reset(self, request, pk=None):
+        """
+        Flags device as having had a factory reset performed, freezing offline unlock code reuse
+        until Admin approval is granted.
+        POST /api/devices/{id}/flag-reset/
+        """
+        device = self.get_object()
+        device.phone_reset_detected = True
+        device.phone_reset_detected_at = timezone.now()
+        device.phone_reset_approved = False
+        device.status = DeviceLockStatus.LOCKED
+        device.save(update_fields=['phone_reset_detected', 'phone_reset_detected_at', 'phone_reset_approved', 'status'])
+
+        AuditLog.objects.create(
+            user=request.user,
+            action="DEVICE_FACTORY_RESET_FLAGGED",
+            ip_address=get_client_ip(request),
+            details={"device_id": device.id, "imei": device.imei}
+        )
+        return Response({
+            "success": True,
+            "message": f"Device {device.imei} marked as reset. Offline code reuse now requires Admin approval.",
+            "phone_reset_detected": True,
+            "status": device.status
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='request-code-reuse')
+    def request_code_reuse(self, request, pk=None):
+        """
+        Retailer or Store submits a request to Admin to re-authorize using the offline
+        unlock code on a device after a factory reset has occurred.
+        POST /api/devices/{id}/request-code-reuse/
+        Body: { "reason": "Customer factory reset phone, requesting admin approval to unlock" }
+        """
+        device = self.get_object()
+        user = request.user
+        
+        # Check permissions: Retailer must own device or be company staff
+        if getattr(user, 'role', '') == 'RETAILER' and device.retailer_id != user.id:
+            return Response({"detail": "You can only request code reuse for devices registered to your store."}, status=status.HTTP_403_FORBIDDEN)
+        if getattr(user, 'role', '') == 'CUSTOMER':
+            return Response({"detail": "Customers cannot request code reuse directly. Please contact your retailer."}, status=status.HTTP_403_FORBIDDEN)
+
+        reason = str(request.data.get('reason', '')).strip() or "Customer factory reset device, requesting unlock code reuse authorization."
+        
+        code_req = CodeReuseRequest.objects.create(
+            device=device,
+            retailer=device.retailer or user,
+            code=device.offline_unlock_code,
+            reason=reason,
+            status=CodeReuseRequestStatus.PENDING
+        )
+
+        AuditLog.objects.create(
+            user=user,
+            action="REQUESTED_CODE_REUSE_AFTER_RESET",
+            ip_address=get_client_ip(request),
+            details={"device_id": device.id, "imei": device.imei, "request_id": code_req.id, "reason": reason}
+        )
+
+        # Notify Super Admin / Staff
+        try:
+            from accounts.models import User, Role
+            from accounts.views import send_system_notification
+            admins = User.objects.filter(role__in=[Role.SUPER_ADMIN, Role.STAFF_OPERATIONS])
+            for adm in admins[:5]:
+                send_system_notification(
+                    recipient=adm,
+                    title="⚠️ Code Reuse Request (Reset Detected)",
+                    message=f"Retailer {user.username} requested code reuse approval for reset device {device.imei}. Reason: {reason}",
+                    notification_type='SYSTEM',
+                    reference_id=code_req.id,
+                    sender=user
+                )
+        except Exception:
+            pass
+
+        serializer = CodeReuseRequestSerializer(code_req)
+        return Response({
+            "success": True,
+            "message": f"Code reuse request submitted to Admin for device {device.imei}.",
+            "request": serializer.data
+        }, status=status.HTTP_201_CREATED)
+
 
     @action(detail=True, methods=['get'], url_path='apps')
     def get_apps(self, request, pk=None):
@@ -2323,10 +2429,16 @@ class DeviceHeartbeatView(APIView):
         # Update telemetry
         device.last_online_at = timezone.now()
         device.ip_address = get_client_ip(request)
+        if raw_data.get('phone_reset') or raw_data.get('is_reset') or raw_data.get('factory_reset'):
+            device.phone_reset_detected = True
+            device.phone_reset_detected_at = timezone.now()
+            device.phone_reset_approved = False
+            device.status = DeviceLockStatus.LOCKED
+
         if not getattr(device, 'is_activated', False):
             device.is_activated = True
             device.activated_at = timezone.now()
-            if device.status == DeviceLockStatus.INACTIVE:
+            if device.status == DeviceLockStatus.INACTIVE and not getattr(device, 'phone_reset_detected', False):
                 device.status = DeviceLockStatus.ACTIVE
 
         if 'battery_level' in serializer.validated_data:
@@ -3030,13 +3142,30 @@ class VerifyOfflineCodeView(APIView):
                     "is_expired": True
                 }, status=status.HTTP_400_BAD_REQUEST)
 
+        # Check phone reset protection: If reset was detected, Admin approval is required to reuse code
+        if getattr(device, 'phone_reset_detected', False) and not getattr(device, 'phone_reset_approved', False):
+            return Response({
+                "success": False,
+                "valid": False,
+                "device_id": device.id,
+                "imei": device.imei,
+                "phone_reset_detected": True,
+                "requires_admin_approval": True,
+                "error": "A phone reset was detected on this device. Admin approval is required before this offline unlock code can be reused."
+            }, status=status.HTTP_403_FORBIDDEN)
+
         should_unlock = request.data.get('unlock_device') or request.data.get('auto_unlock')
         if isinstance(should_unlock, str):
             should_unlock = should_unlock.lower() in ('true', '1', 'yes')
 
         if should_unlock and device.status == DeviceLockStatus.LOCKED:
             device.status = DeviceLockStatus.ACTIVE
-            device.save(update_fields=['status'])
+            update_fields = ['status']
+            if getattr(device, 'phone_reset_detected', False):
+                device.phone_reset_detected = False
+                device.phone_reset_approved = False
+                update_fields.extend(['phone_reset_detected', 'phone_reset_approved'])
+            device.save(update_fields=update_fields)
             DeviceCommand.objects.create(
                 device=device,
                 command_type=CommandType.UNLOCK,
@@ -3066,3 +3195,159 @@ class VerifyOfflineCodeView(APIView):
             "is_master_code": is_master_match,
             "message": "Offline unlock code is valid." + (" Device has been unlocked." if should_unlock else "")
         })
+
+
+class CodeReuseRequestViewSet(viewsets.ModelViewSet):
+    """
+    Code Reuse & Phone Reset Approval Management.
+    GET   /api/code-reuse-requests/ : List requests (supports ?status=PENDING, ?device_id=..., ?imei=...)
+    GET   /api/code-reuse-requests/{id}/ : Retrieve single request details
+    POST  /api/code-reuse-requests/{id}/approve/ : Super Admin or Operations Staff approves code reuse for reset phone
+    POST  /api/code-reuse-requests/{id}/reject/ : Super Admin or Operations Staff rejects request
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    serializer_class = CodeReuseRequestSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        from .models import CodeReuseRequest
+        qs = CodeReuseRequest.objects.all().select_related('device', 'retailer', 'resolved_by')
+
+        if getattr(user, 'role', '') == 'RETAILER':
+            qs = qs.filter(retailer=user)
+        elif getattr(user, 'role', '') not in ('SUPER_ADMIN', 'STAFF_OPERATIONS'):
+            # Downstream hierarchy or own subtree
+            from accounts.permissions import is_downstream_user
+            subordinates = user.get_all_subordinates()
+            qs = qs.filter(retailer__in=subordinates)
+
+        # Filters
+        req_status = self.request.query_params.get('status')
+        if req_status:
+            qs = qs.filter(status=req_status.upper())
+        device_id = self.request.query_params.get('device_id')
+        if device_id:
+            qs = qs.filter(device_id=device_id)
+        imei = self.request.query_params.get('imei')
+        if imei:
+            qs = qs.filter(device__imei=imei.strip())
+
+        return qs
+
+    @action(detail=True, methods=['post'], url_path='approve')
+    def approve(self, request, pk=None):
+        user = request.user
+        if getattr(user, 'role', '') not in ('SUPER_ADMIN', 'STAFF_OPERATIONS'):
+            return Response(
+                {"detail": "Only Super Admin or Operations Staff can approve code reuse requests."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        code_req = self.get_object()
+        from .models import CodeReuseRequestStatus
+        if code_req.status != CodeReuseRequestStatus.PENDING:
+            return Response(
+                {"detail": f"Request has already been {code_req.status.lower()}."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        code_req.status = CodeReuseRequestStatus.APPROVED
+        code_req.resolved_by = user
+        code_req.resolved_at = timezone.now()
+        code_req.save(update_fields=['status', 'resolved_by', 'resolved_at'])
+
+        # Re-authorize device
+        device = code_req.device
+        device.phone_reset_approved = True
+        device.phone_reset_approved_at = timezone.now()
+        device.phone_reset_approved_by = user
+        device.save(update_fields=['phone_reset_approved', 'phone_reset_approved_at', 'phone_reset_approved_by'])
+
+        AuditLog.objects.create(
+            user=user,
+            action="APPROVED_CODE_REUSE_AFTER_RESET",
+            ip_address=get_client_ip(request),
+            details={
+                "request_id": code_req.id,
+                "device_id": device.id,
+                "imei": device.imei,
+                "code": code_req.code,
+                "retailer": code_req.retailer.username
+            }
+        )
+
+        # Send in-app notification to retailer
+        try:
+            from accounts.views import send_system_notification
+            send_system_notification(
+                recipient=code_req.retailer,
+                title="✅ Code Reuse Approved by Admin",
+                message=f"Admin has approved offline unlock code reuse for reset device {device.imei}. You may now use code {code_req.code or device.offline_unlock_code} to unlock.",
+                notification_type='SYSTEM',
+                reference_id=device.id,
+                sender=user
+            )
+        except Exception:
+            pass
+
+        return Response({
+            "success": True,
+            "message": f"Code reuse approved for device {device.imei}. The offline unlock code is now re-authorized.",
+            "request": self.get_serializer(code_req).data
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='reject')
+    def reject(self, request, pk=None):
+        user = request.user
+        if getattr(user, 'role', '') not in ('SUPER_ADMIN', 'STAFF_OPERATIONS'):
+            return Response(
+                {"detail": "Only Super Admin or Operations Staff can reject code reuse requests."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        code_req = self.get_object()
+        from .models import CodeReuseRequestStatus
+        if code_req.status != CodeReuseRequestStatus.PENDING:
+            return Response(
+                {"detail": f"Request has already been {code_req.status.lower()}."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        rejection_reason = str(request.data.get('reason') or request.data.get('rejection_reason', '')).strip() or "Request rejected by administrator."
+        code_req.status = CodeReuseRequestStatus.REJECTED
+        code_req.resolved_by = user
+        code_req.resolved_at = timezone.now()
+        code_req.rejection_reason = rejection_reason
+        code_req.save(update_fields=['status', 'resolved_by', 'resolved_at', 'rejection_reason'])
+
+        AuditLog.objects.create(
+            user=user,
+            action="REJECTED_CODE_REUSE_AFTER_RESET",
+            ip_address=get_client_ip(request),
+            details={
+                "request_id": code_req.id,
+                "device_id": code_req.device.id,
+                "imei": code_req.device.imei,
+                "rejection_reason": rejection_reason
+            }
+        )
+
+        try:
+            from accounts.views import send_system_notification
+            send_system_notification(
+                recipient=code_req.retailer,
+                title="❌ Code Reuse Rejected by Admin",
+                message=f"Code reuse request for device {code_req.device.imei} was rejected. Reason: {rejection_reason}",
+                notification_type='SYSTEM',
+                reference_id=code_req.device.id,
+                sender=user
+            )
+        except Exception:
+            pass
+
+        return Response({
+            "success": True,
+            "message": f"Code reuse request rejected for device {code_req.device.imei}.",
+            "request": self.get_serializer(code_req).data
+        }, status=status.HTTP_200_OK)
+
