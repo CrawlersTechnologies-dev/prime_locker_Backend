@@ -36,6 +36,7 @@ from .views import (
     RetailerUPIMandateRegisterView,
     RetailerUPIMandateStatusView,
     UserRoleTransferView,
+    UserParentReassignView,
 )
 
 router = DefaultRouter()
@@ -78,5 +79,7 @@ urlpatterns = [
     path('settings/terms-and-conditions/', RetailerTermsAndConditionsView.as_view(), name='retailer_terms_and_conditions'),
     path('whatsapp/campaigns/', WhatsAppCampaignView.as_view(), name='whatsapp_campaigns'),
     path('users/<int:pk>/transfer-role/', UserRoleTransferView.as_view(), name='user_transfer_role'),
+    path('users/<int:pk>/reassign-parent/', UserParentReassignView.as_view(), name='user_reassign_parent'),
+    path('users/<int:pk>/eligible-parents/', UserParentReassignView.as_view(), name='user_eligible_parents'),
     path('', include(router.urls)),
 ]

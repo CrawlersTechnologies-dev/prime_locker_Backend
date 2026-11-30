@@ -1944,6 +1944,209 @@ class PlatformSettingsSupportPhoneTests(TestCase):
         self.assertIn('+91 8000-111-333', res.data['support_phones_list'])
 
 
+class AdminReassignParentTests(TestCase):
+    def setUp(self):
+        from devices.models import Device, DeviceLockStatus, OSType
+
+        self.admin = User.objects.create_superuser(
+            username='super_admin_rp',
+            email='admin_rp@test.com',
+            password='AdminPassword@123'
+        )
+
+        self.sd = User.objects.create_user(
+            username='sd_rp',
+            email='sd_rp@test.com',
+            password='Password@123',
+            role=Role.SUPER_DISTRIBUTOR,
+            parent=self.admin,
+            mobile_number='+919811111111'
+        )
+
+        self.dist1 = User.objects.create_user(
+            username='dist1_rp',
+            email='dist1_rp@test.com',
+            password='Password@123',
+            role=Role.DISTRIBUTOR,
+            parent=self.sd,
+            mobile_number='+919822222222'
+        )
+
+        self.dist2 = User.objects.create_user(
+            username='dist2_rp',
+            email='dist2_rp@test.com',
+            password='Password@123',
+            role=Role.DISTRIBUTOR,
+            parent=self.sd,
+            mobile_number='+919833333333'
+        )
+
+        self.retailer = User.objects.create_user(
+            username='ret_rp',
+            email='ret_rp@test.com',
+            password='Password@123',
+            role=Role.RETAILER,
+            parent=self.dist1,
+            mobile_number='+919844444444'
+        )
+
+        self.retailer2 = User.objects.create_user(
+            username='ret2_rp',
+            email='ret2_rp@test.com',
+            password='Password@123',
+            role=Role.RETAILER,
+            parent=self.dist2,
+            mobile_number='+919855555555'
+        )
+
+        self.customer = User.objects.create_user(
+            username='cust_rp',
+            email='cust_rp@test.com',
+            password='Password@123',
+            role=Role.CUSTOMER,
+            parent=self.retailer,
+            mobile_number='+919866666666'
+        )
+
+        self.device = Device.objects.create(
+            imei='861234567890123',
+            brand='Samsung',
+            model='Galaxy A14',
+            os_type=OSType.ANDROID,
+            status=DeviceLockStatus.ACTIVE,
+            customer=self.customer,
+            retailer=self.retailer
+        )
+
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.admin)
+
+        self.retailer_client = APIClient()
+        self.retailer_client.force_authenticate(user=self.retailer)
+
+    def test_admin_can_reassign_retailer_parent_successfully(self):
+        """Admin can reassign retailer parent to another distributor via role action"""
+        from accounts.models import AuditLog, Notification
+
+        resp = self.admin_client.post(f'/api/retailers/{self.retailer.id}/reassign-parent/', {
+            'new_parent_id': self.dist2.id,
+            'remarks': 'Moved to Distributor 2'
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data['success'])
+        self.assertEqual(resp.data['old_parent']['id'], self.dist1.id)
+        self.assertEqual(resp.data['new_parent']['id'], self.dist2.id)
+
+        self.retailer.refresh_from_db()
+        self.assertEqual(self.retailer.parent_id, self.dist2.id)
+
+        # Audit log verification
+        log = AuditLog.objects.filter(action="USER_PARENT_REASSIGNED", user=self.admin).latest('timestamp')
+        self.assertEqual(log.details['target_user_id'], self.retailer.id)
+        self.assertEqual(log.details['new_parent_id'], self.dist2.id)
+
+        # Downline preservation: Customer is still under retailer
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.parent_id, self.retailer.id)
+
+    def test_universal_user_endpoint_reassign_parent(self):
+        """Admin can reassign parent via universal /api/users/{id}/reassign-parent/"""
+        resp = self.admin_client.post(f'/api/users/{self.retailer.id}/reassign-parent/', {
+            'new_parent_id': self.dist2.id
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.retailer.refresh_from_db()
+        self.assertEqual(self.retailer.parent_id, self.dist2.id)
+
+    def test_self_parenting_rejected(self):
+        """Setting a user as their own parent is rejected with 400"""
+        resp = self.admin_client.post(f'/api/retailers/{self.retailer.id}/reassign-parent/', {
+            'new_parent_id': self.retailer.id
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("cannot be their own parent", resp.data['detail'])
+
+    def test_circular_hierarchy_rejected(self):
+        """Setting a downstream subordinate as the new parent is rejected with 400"""
+        # distributor1 is parent of retailer. Making retailer the parent of distributor1 is circular!
+        resp = self.admin_client.post(f'/api/distributors/{self.dist1.id}/reassign-parent/', {
+            'new_parent_id': self.retailer.id
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(
+            "circular hierarchy" in resp.data['detail'] or "cannot have parent with role" in resp.data['detail']
+        )
+
+    def test_incompatible_parent_role_rejected(self):
+        """Assigning a parent with incompatible/lower role is rejected with 400"""
+        # Retailer cannot be parent of a Distributor (retailer2 is outside dist1's tree)
+        resp = self.admin_client.post(f'/api/distributors/{self.dist1.id}/reassign-parent/', {
+            'new_parent_id': self.retailer2.id
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("cannot have parent with role", resp.data['detail'])
+
+    def test_non_admin_cannot_reassign_parent(self):
+        """Retailer or non-company user cannot reassign parents"""
+        resp = self.retailer_client.post(f'/api/users/{self.retailer.id}/reassign-parent/', {
+            'new_parent_id': self.dist2.id
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn("Only Super Admin or Staff", resp.data['detail'])
+
+    def test_reassign_customer_parent_updates_devices(self):
+        """Reassigning a customer to a new retailer updates the customer's devices"""
+        resp = self.admin_client.post(f'/api/customers/{self.customer.id}/reassign-parent/', {
+            'new_parent_id': self.retailer2.id,
+            'reassign_customer_devices': True
+        }, format='json')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.parent_id, self.retailer2.id)
+
+        # Device retailer updated to retailer2
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.retailer_id, self.retailer2.id)
+
+    def test_eligible_parents_endpoint(self):
+        """Eligible parents endpoint returns compatible parents and excludes subordinates"""
+        resp = self.admin_client.get(f'/api/retailers/{self.retailer.id}/eligible-parents/')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        eligible_ids = [p['id'] for p in resp.data['eligible_parents']]
+        self.assertIn(self.dist1.id, eligible_ids)
+        self.assertIn(self.dist2.id, eligible_ids)
+        self.assertIn(self.sd.id, eligible_ids)
+        self.assertIn(self.admin.id, eligible_ids)
+
+        # Excludes self and customer (subordinate)
+        self.assertNotIn(self.retailer.id, eligible_ids)
+        self.assertNotIn(self.customer.id, eligible_ids)
+
+    def test_perform_update_patch_reassigns_and_validates(self):
+        """Standard PATCH /api/retailers/{id}/ with parent validates and updates"""
+        # 1. Valid PATCH update
+        resp = self.admin_client.patch(f'/api/retailers/{self.retailer.id}/', {
+            'parent': self.dist2.id
+        }, format='json')
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.retailer.refresh_from_db()
+        self.assertEqual(self.retailer.parent_id, self.dist2.id)
+
+        # 2. Invalid self-parent PATCH rejected
+        resp_bad = self.admin_client.patch(f'/api/retailers/{self.retailer.id}/', {
+            'parent': self.retailer.id
+        }, format='json')
+        self.assertEqual(resp_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+
 
 
 

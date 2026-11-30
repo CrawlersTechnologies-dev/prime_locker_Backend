@@ -2,7 +2,7 @@ import os
 import mimetypes
 from django.http import FileResponse, Http404
 from django.conf import settings
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions, status, serializers
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -38,6 +38,8 @@ from .serializers import (
     RetailerMandateHistorySerializer,
 )
 from .models import (
+    Role,
+    Notification,
     AuditLog,
     PasswordResetOTP,
     is_company_user,
@@ -48,7 +50,7 @@ from .models import (
     RetailerMandateHistory,
     NotificationType,
 )
-from .permissions import is_downstream_user
+from .permissions import is_downstream_user, is_subordinate_of
 import json
 import logging
 import random
@@ -58,6 +60,171 @@ import urllib.request
 logger = logging.getLogger(__name__)
 
 User = get_user_model()
+
+ALLOWED_PARENT_ROLES = {
+    Role.CUSTOMER: [Role.RETAILER, Role.SUPER_ADMIN],
+    Role.RETAILER: [Role.SUB_DISTRIBUTOR, Role.DISTRIBUTOR, Role.SUPER_DISTRIBUTOR, Role.SUPER_ADMIN],
+    Role.SUB_DISTRIBUTOR: [Role.DISTRIBUTOR, Role.SUPER_DISTRIBUTOR, Role.SUPER_ADMIN],
+    Role.DISTRIBUTOR: [Role.SUPER_DISTRIBUTOR, Role.SUPER_ADMIN],
+    Role.SUPER_DISTRIBUTOR: [Role.SUPER_ADMIN],
+}
+
+def execute_parent_reassignment(target_user, new_parent_id, requesting_user, request=None, remarks="", reassign_devices=True):
+    from accounts.models import is_company_user, Role, Notification, NotificationType
+    from accounts.permissions import is_subordinate_of
+    from devices.models import Device
+
+    # 1. Permission check: Only Super Admin or Staff Operations
+    if not (is_company_user(requesting_user) or requesting_user.role == Role.SUPER_ADMIN):
+        return False, {"detail": "Only Super Admin or Staff Operations can reassign parents."}, status.HTTP_403_FORBIDDEN
+
+    # 2. Target check: Cannot reassign Super Admin or Company Staff
+    if target_user.role == Role.SUPER_ADMIN or is_company_user(target_user):
+        return False, {"detail": "Company staff and Super Admin cannot have their parent reassigned."}, status.HTTP_400_BAD_REQUEST
+
+    # 3. Resolve new_parent
+    new_parent = None
+    if new_parent_id not in (None, "", 0, "0", "null", "None"):
+        try:
+            new_parent = User.objects.get(id=new_parent_id)
+        except (User.DoesNotExist, ValueError):
+            return False, {"detail": f"Specified new_parent with id '{new_parent_id}' does not exist."}, status.HTTP_404_NOT_FOUND
+
+        # Self-parent check
+        if new_parent.id == target_user.id:
+            return False, {"detail": "A user cannot be their own parent."}, status.HTTP_400_BAD_REQUEST
+
+        # Circular hierarchy check
+        if is_subordinate_of(target_user, new_parent):
+            return False, {"detail": "Cannot assign a downstream subordinate as the new parent (circular hierarchy)."}, status.HTTP_400_BAD_REQUEST
+
+        # Inactive check
+        if not new_parent.is_active:
+            return False, {"detail": "Cannot assign an inactive user as parent."}, status.HTTP_400_BAD_REQUEST
+
+        # Role compatibility
+        allowed_roles = ALLOWED_PARENT_ROLES.get(target_user.role, [])
+        if new_parent.role not in allowed_roles:
+            return False, {
+                "detail": f"A '{target_user.role}' cannot have parent with role '{new_parent.role}'. Allowed parent roles: {', '.join(allowed_roles)}."
+            }, status.HTTP_400_BAD_REQUEST
+    else:
+        # If None / root specified: Only Super Distributor or Retailer under Super Admin
+        allowed_roles = ALLOWED_PARENT_ROLES.get(target_user.role, [])
+        if Role.SUPER_ADMIN in allowed_roles and requesting_user.role == Role.SUPER_ADMIN:
+            new_parent = requesting_user
+        elif target_user.role == Role.SUPER_DISTRIBUTOR:
+            new_parent = None
+        else:
+            return False, {
+                "detail": f"A '{target_user.role}' must have an assigned parent. Please specify 'new_parent_id'."
+            }, status.HTTP_400_BAD_REQUEST
+
+    old_parent = target_user.parent
+    target_user.parent = new_parent
+    target_user.save(update_fields=['parent'])
+
+    # Reassign customer devices if applicable
+    devices_updated = 0
+    if target_user.role == Role.CUSTOMER and reassign_devices and new_parent and new_parent.role == Role.RETAILER:
+        devices_updated = Device.objects.filter(customer=target_user).update(retailer=new_parent)
+
+    # Audit log
+    ip = get_client_ip(request) if request else "127.0.0.1"
+    AuditLog.objects.create(
+        user=requesting_user,
+        action="USER_PARENT_REASSIGNED",
+        ip_address=ip,
+        details={
+            "target_user_id": target_user.id,
+            "target_username": target_user.username,
+            "target_role": target_user.role,
+            "old_parent_id": old_parent.id if old_parent else None,
+            "old_parent_username": old_parent.username if old_parent else None,
+            "old_parent_role": old_parent.role if old_parent else None,
+            "new_parent_id": new_parent.id if new_parent else None,
+            "new_parent_username": new_parent.username if new_parent else None,
+            "new_parent_role": new_parent.role if new_parent else None,
+            "devices_updated": devices_updated,
+            "remarks": str(remarks or "")
+        }
+    )
+
+    # In-app notifications
+    try:
+        if new_parent:
+            Notification.objects.create(
+                recipient=new_parent,
+                sender=requesting_user,
+                title="New Downline Assigned",
+                message=f"{target_user.get_role_display()} '{target_user.get_full_name() or target_user.username}' has been reassigned under your account.",
+                notification_type=NotificationType.PARTNER_ADDED
+            )
+        if old_parent:
+            Notification.objects.create(
+                recipient=old_parent,
+                sender=requesting_user,
+                title="Downline Reassigned",
+                message=f"{target_user.get_role_display()} '{target_user.get_full_name() or target_user.username}' has been reassigned to another upline.",
+                notification_type=NotificationType.SYSTEM
+            )
+    except Exception:
+        pass
+
+    data = {
+        "success": True,
+        "message": f"Parent successfully reassigned for {target_user.get_role_display()} '{target_user.username}'.",
+        "user": {
+            "id": target_user.id,
+            "username": target_user.username,
+            "role": target_user.role,
+            "name": f"{target_user.first_name} {target_user.last_name}".strip() or target_user.username
+        },
+        "old_parent": {
+            "id": old_parent.id,
+            "username": old_parent.username,
+            "role": old_parent.role,
+            "business_name": old_parent.business_name
+        } if old_parent else None,
+        "new_parent": {
+            "id": new_parent.id,
+            "username": new_parent.username,
+            "role": new_parent.role,
+            "business_name": new_parent.business_name
+        } if new_parent else None,
+        "affected_subordinates_count": len(target_user.get_all_subordinates()),
+        "devices_updated": devices_updated
+    }
+    return True, data, status.HTTP_200_OK
+
+
+def get_eligible_parents_for_user(target_user):
+    from accounts.models import Role
+    allowed_roles = ALLOWED_PARENT_ROLES.get(target_user.role, [])
+    if not allowed_roles:
+        return []
+
+    # Get downstream subordinates to exclude
+    subordinate_ids = set(u.id for u in target_user.get_all_subordinates())
+    subordinate_ids.add(target_user.id)
+
+    candidates = User.objects.filter(
+        role__in=allowed_roles,
+        is_active=True
+    ).exclude(id__in=subordinate_ids).order_by('role', 'username')
+
+    result = []
+    for c in candidates:
+        result.append({
+            "id": c.id,
+            "username": c.username,
+            "role": c.role,
+            "role_display": c.get_role_display(),
+            "name": f"{c.first_name} {c.last_name}".strip() or c.username,
+            "business_name": c.business_name or "",
+            "mobile_number": c.mobile_number or ""
+        })
+    return result
 
 def get_client_ip(request):
     x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
@@ -164,20 +331,24 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         user = self.request.user
-        parent = self.request.data.get('parent')
-        
-        # Only SUPER_ADMIN can reassign parents
-        if user.role == 'SUPER_ADMIN' and parent:
-            parent_instance = User.objects.filter(id=parent).first()
-            if parent_instance:
-                serializer.save(parent=parent_instance)
+        instance = serializer.instance
+        if 'parent' in self.request.data:
+            from accounts.models import is_company_user
+            if user.role == 'SUPER_ADMIN' or is_company_user(user):
+                parent_val = self.request.data.get('parent')
+                current_parent_id = instance.parent_id
+                target_parent_id = getattr(parent_val, 'id', parent_val)
+                if target_parent_id != current_parent_id:
+                    success, res_data, _ = execute_parent_reassignment(
+                        instance, target_parent_id, user, request=self.request
+                    )
+                    if not success:
+                        raise serializers.ValidationError({"parent": res_data.get('detail', 'Invalid parent reassignment.')})
             else:
-                serializer.save()
-        else:
-            # If not SUPER_ADMIN, completely ignore any parent field sent in request
-            # and just save the other fields
-            serializer.save()
-            
+                # If not company user, ignore parent field
+                pass
+
+        serializer.save()
         AuditLog.objects.create(
             user=user,
             action=f"UPDATED_{self.target_role}",
@@ -225,6 +396,43 @@ class BaseRoleViewSet(viewsets.ModelViewSet):
         """
         target_user = self.get_object()
         return self._do_partner_role_transfer(target_user, request)
+
+    @action(detail=True, methods=['post'], url_path='reassign-parent')
+    def reassign_parent(self, request, pk=None):
+        """
+        Admin reassigns the parent user for this user (e.g. POST /api/retailers/{id}/reassign-parent/).
+        Body: {
+            "new_parent_id": 5, // optional/required depending on role
+            "remarks": "Transferred under Bengaluru Central Hub", // optional
+            "reassign_customer_devices": true // optional (default true for customers)
+        }
+        """
+        target_user = self.get_object()
+        new_parent_id = request.data.get('new_parent_id') or request.data.get('parent_id') or request.data.get('parent')
+        remarks = request.data.get('remarks', '')
+        reassign_devices = request.data.get('reassign_customer_devices', True)
+        if isinstance(reassign_devices, str):
+            reassign_devices = reassign_devices.lower() in ('true', '1', 'yes')
+
+        success, data, status_code = execute_parent_reassignment(
+            target_user, new_parent_id, request.user, request=request, remarks=remarks, reassign_devices=reassign_devices
+        )
+        return Response(data, status=status_code)
+
+    @action(detail=True, methods=['get'], url_path='eligible-parents')
+    def eligible_parents(self, request, pk=None):
+        """
+        Returns list of eligible parents for this user (e.g. GET /api/retailers/{id}/eligible-parents/).
+        """
+        target_user = self.get_object()
+        parents = get_eligible_parents_for_user(target_user)
+        return Response({
+            "user_id": target_user.id,
+            "username": target_user.username,
+            "role": target_user.role,
+            "count": len(parents),
+            "eligible_parents": parents
+        })
 
     @action(detail=False, methods=['post'], url_path='reset-password')
     def reset_partner_password(self, request):
@@ -3764,3 +3972,44 @@ class UserRoleTransferView(APIView):
 
         dummy_vs = BaseRoleViewSet()
         return dummy_vs._do_partner_role_transfer(target_user, request)
+
+
+class UserParentReassignView(APIView):
+    """
+    POST /api/users/{id}/reassign-parent/
+    GET  /api/users/{id}/eligible-parents/
+    Universal endpoint for Super Admin and Staff Operations to reassign any child user's parent.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        try:
+            target_user = User.objects.get(pk=pk)
+        except User.DoesNotExist:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        new_parent_id = request.data.get('new_parent_id') or request.data.get('parent_id') or request.data.get('parent')
+        remarks = request.data.get('remarks', '')
+        reassign_devices = request.data.get('reassign_customer_devices', True)
+        if isinstance(reassign_devices, str):
+            reassign_devices = reassign_devices.lower() in ('true', '1', 'yes')
+
+        success, data, status_code = execute_parent_reassignment(
+            target_user, new_parent_id, request.user, request=request, remarks=remarks, reassign_devices=reassign_devices
+        )
+        return Response(data, status=status_code)
+
+    def get(self, request, pk):
+        try:
+            target_user = User.objects.get(pk=pk)
+        except User.DoesNotExist:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        parents = get_eligible_parents_for_user(target_user)
+        return Response({
+            "user_id": target_user.id,
+            "username": target_user.username,
+            "role": target_user.role,
+            "count": len(parents),
+            "eligible_parents": parents
+        })

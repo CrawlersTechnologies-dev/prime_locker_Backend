@@ -51,3 +51,23 @@ def is_downstream_user(ancestor, target):
         visited.add(curr.id)
         curr = curr.parent
     return False
+
+
+def is_subordinate_of(ancestor, candidate):
+    """
+    Returns True if `candidate` is equal to `ancestor` or is anywhere in `ancestor`'s
+    subtree (strictly via parent pointers).
+    Used for circular hierarchy / cycle prevention.
+    """
+    if not ancestor or not candidate:
+        return False
+    if ancestor.id == candidate.id:
+        return True
+    curr = candidate.parent
+    visited = set()
+    while curr and curr.id not in visited:
+        if curr.id == ancestor.id:
+            return True
+        visited.add(curr.id)
+        curr = curr.parent
+    return False
