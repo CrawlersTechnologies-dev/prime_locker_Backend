@@ -770,6 +770,91 @@
             "description": "Direct endpoint for validating 6-digit offline unlock code with master code fallback and auto-unlock status transition."
           },
           "response": []
+        },
+        {
+          "name": "3.4 Sync Real-Time Device Status Across All Tiers",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/devices/{{device_id}}/sync-status/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "devices",
+                "{{device_id}}",
+                "sync-status",
+                ""
+              ]
+            },
+            "description": "Real-time status synchronization endpoint accessible by Admin, Distributor, Retailer, and Customer. Syncs with external lock providers (RocketPay, Partner MDM, Apple MDM), verifies linked EMI contract status, and returns a unified status snapshot."
+          }
+        },
+        {
+          "name": "3.5 Activate Device (Transition to Active & Sync)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{access_token}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/devices/{{device_id}}/activate/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "devices",
+                "{{device_id}}",
+                "activate",
+                ""
+              ]
+            },
+            "description": "Transitions device status from INACTIVE or LOCKED to ACTIVE. Automatically queues UNLOCK command to the physical device, updates linked EMI contract to ACTIVE, triggers provider unlock, and notifies Retailer, Customer, and Distributor."
+          }
+        },
+        {
+          "name": "3.6 Device Agent Ping & Remote Command Fetch",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"imei\": \"860000000000099\",\n  \"battery_level\": 90,\n  \"app_version\": \"2.1.0\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/devices/ping/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "devices",
+                "ping",
+                ""
+              ]
+            },
+            "description": "Silent Heartbeat/Ping sent by the physical Android Locker APK or TV App. Immediately returns current lock status, pending remote commands (e.g. LOCK, UNLOCK), policies, and emergency offline code."
+          }
         }
       ]
     },

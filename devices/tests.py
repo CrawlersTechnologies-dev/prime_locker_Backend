@@ -1681,3 +1681,213 @@ class AppleMDMBackendTests(TestCase):
             action='UNLOCK'
         )
 
+
+class DeviceStatusSyncTests(TestCase):
+    def setUp(self):
+        self.super_admin = User.objects.create_superuser(
+            username='sync_superadmin',
+            email='syncadmin@test.com',
+            password='AdminPassword@123',
+            role='SUPER_ADMIN'
+        )
+        self.distributor = User.objects.create_user(
+            username='sync_distributor',
+            first_name='Distributor',
+            last_name='Dave',
+            business_name='Dave Distribution',
+            mobile_number='9876543100',
+            email='dist@test.com',
+            password='Password@123',
+            role='DISTRIBUTOR',
+            parent=self.super_admin
+        )
+        self.retailer = User.objects.create_user(
+            username='sync_retailer',
+            first_name='Retailer',
+            last_name='Rob',
+            business_name='Rob Mobile World',
+            mobile_number='9876543200',
+            email='retailer@test.com',
+            password='Password@123',
+            role='RETAILER',
+            parent=self.distributor
+        )
+        self.customer = User.objects.create_user(
+            username='sync_customer',
+            first_name='Customer',
+            last_name='Charlie',
+            mobile_number='9876543300',
+            email='customer@test.com',
+            password='Password@123',
+            role='CUSTOMER',
+            parent=self.retailer
+        )
+
+        self.device = Device.objects.create(
+            customer=self.customer,
+            retailer=self.retailer,
+            imei='860000000000099',
+            brand='Samsung',
+            model='Galaxy A54',
+            status=DeviceLockStatus.INACTIVE,
+            is_activated=False
+        )
+
+        from emi.models import CustomerEMIContract, EMIContractStatus
+        from decimal import Decimal
+        self.contract = CustomerEMIContract.objects.create(
+            customer=self.customer,
+            retailer=self.retailer,
+            device_imei=self.device.imei,
+            lock_device=self.device,
+            total_amount=Decimal('20000.00'),
+            tenure_months=6,
+            monthly_emi_amount=Decimal('3333.33'),
+            financed_amount=Decimal('20000.00'),
+            first_emi_date=timezone.localdate(),
+            status=EMIContractStatus.ACTIVE
+        )
+        self.device.emi_contract = self.contract
+        self.device.save()
+
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.super_admin)
+
+        self.dist_client = APIClient()
+        self.dist_client.force_authenticate(user=self.distributor)
+
+        self.ret_client = APIClient()
+        self.ret_client.force_authenticate(user=self.retailer)
+
+        self.cust_client = APIClient()
+        self.cust_client.force_authenticate(user=self.customer)
+
+        self.anon_client = APIClient()
+
+    def test_admin_lock_automatically_syncs_to_retailer_distributor_customer_and_device(self):
+        """When Admin locks a device, the status automatically syncs to Retailer, Distributor, Customer, and Device APK."""
+        from accounts.models import Notification
+        from devices.models import CommandType, CommandStatus
+
+        # 1. Admin locks device
+        lock_resp = self.admin_client.post(f'/api/devices/{self.device.id}/lock/', {
+            'reason': 'Admin testing remote lock'
+        }, format='json')
+        self.assertEqual(lock_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(lock_resp.data['status'], 'LOCKED')
+
+        # 2. Linked EMI contract status synced to LOCKED
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, 'LOCKED')
+
+        # 3. Retailer sees updated LOCKED status and distributor details
+        ret_resp = self.ret_client.get(f'/api/devices/{self.device.id}/')
+        self.assertEqual(ret_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(ret_resp.data['status'], 'LOCKED')
+        self.assertEqual(ret_resp.data['status_display'], 'Locked')
+        self.assertEqual(ret_resp.data['emi_status'], 'LOCKED')
+        self.assertIsNotNone(ret_resp.data['distributor_details'])
+        self.assertEqual(ret_resp.data['distributor_details']['id'], self.distributor.id)
+
+        # 4. Distributor sees updated LOCKED status in their list
+        dist_resp = self.dist_client.get('/api/devices/')
+        self.assertEqual(dist_resp.status_code, status.HTTP_200_OK)
+        devices_list = dist_resp.data.get('results', dist_resp.data)
+        dev_in_dist = next(d for d in devices_list if d['id'] == self.device.id)
+        self.assertEqual(dev_in_dist['status'], 'LOCKED')
+
+        # 5. Customer sees updated LOCKED status
+        cust_resp = self.cust_client.get(f'/api/devices/{self.device.id}/')
+        self.assertEqual(cust_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(cust_resp.data['status'], 'LOCKED')
+
+        # 6. Physical Device heartbeat/ping receives LOCKED status and pending LOCK command
+        ping_resp = self.anon_client.post('/api/devices/ping/', {
+            'imei': self.device.imei,
+            'battery_level': 85
+        }, format='json')
+        self.assertEqual(ping_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(ping_resp.data['status'], 'LOCKED')
+        commands = ping_resp.data['commands']
+        self.assertTrue(any(c['command_type'] == 'LOCK' for c in commands))
+
+        # 7. Notifications verified for Retailer, Customer, and Distributor
+        self.assertTrue(Notification.objects.filter(recipient=self.retailer, title='Device Locked').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.customer, title='Device Locked').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.distributor, title='Device Locked').exists())
+
+    def test_admin_unlock_automatically_syncs_to_retailer_distributor_customer_and_device(self):
+        """When Admin unlocks a device, the status automatically syncs to all respective users."""
+        from accounts.models import Notification
+
+        # Set device to locked first
+        self.device.status = DeviceLockStatus.LOCKED
+        self.device.save()
+        self.contract.status = 'LOCKED'
+        self.contract.save()
+
+        # Admin unlocks device
+        unlock_resp = self.admin_client.post(f'/api/devices/{self.device.id}/unlock/', {
+            'reason': 'Payment cleared by Admin'
+        }, format='json')
+        self.assertEqual(unlock_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(unlock_resp.data['status'], 'ACTIVE')
+
+        # Check database
+        self.device.refresh_from_db()
+        self.assertEqual(self.device.status, DeviceLockStatus.ACTIVE)
+        self.contract.refresh_from_db()
+        self.assertEqual(self.contract.status, 'ACTIVE')
+
+        # Retailer check
+        ret_resp = self.ret_client.get(f'/api/devices/{self.device.id}/')
+        self.assertEqual(ret_resp.data['status'], 'ACTIVE')
+        self.assertEqual(ret_resp.data['status_display'], 'Active (Unlocked)')
+        self.assertEqual(ret_resp.data['emi_status'], 'ACTIVE')
+
+        # Customer check
+        cust_resp = self.cust_client.get(f'/api/devices/{self.device.id}/')
+        self.assertEqual(cust_resp.data['status'], 'ACTIVE')
+
+        # Physical Device ping check
+        ping_resp = self.anon_client.post('/api/devices/ping/', {
+            'imei': self.device.imei
+        }, format='json')
+        self.assertEqual(ping_resp.data['status'], 'ACTIVE')
+        self.assertTrue(any(c['command_type'] == 'UNLOCK' for c in ping_resp.data['commands']))
+
+        # Notifications verified
+        self.assertTrue(Notification.objects.filter(recipient=self.retailer, title='Device Unlocked').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.customer, title='Device Unlocked').exists())
+        self.assertTrue(Notification.objects.filter(recipient=self.distributor, title='Device Unlocked').exists())
+
+    def test_admin_activate_automatically_syncs_status(self):
+        """Admin activate transitions device from INACTIVE/LOCKED to ACTIVE and syncs across users."""
+        # Device is INACTIVE
+        self.assertEqual(self.device.status, DeviceLockStatus.INACTIVE)
+
+        act_resp = self.admin_client.post(f'/api/devices/{self.device.id}/activate/')
+        self.assertEqual(act_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(act_resp.data['status'], 'ACTIVE')
+        self.assertTrue(act_resp.data['is_activated'])
+
+        # Retailer views device
+        ret_resp = self.ret_client.get(f'/api/devices/{self.device.id}/')
+        self.assertEqual(ret_resp.data['status'], 'ACTIVE')
+        self.assertTrue(ret_resp.data['is_activated'])
+
+    def test_sync_status_endpoint_returns_unified_snapshot(self):
+        """GET/POST /api/devices/{id}/sync-status/ returns complete real-time status across all tiers."""
+        sync_resp = self.ret_client.get(f'/api/devices/{self.device.id}/sync-status/')
+        self.assertEqual(sync_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(sync_resp.data['success'])
+        self.assertEqual(sync_resp.data['device_id'], self.device.id)
+        self.assertEqual(sync_resp.data['imei'], self.device.imei)
+        self.assertEqual(sync_resp.data['retailer']['id'], self.retailer.id)
+        self.assertEqual(sync_resp.data['customer']['id'], self.customer.id)
+        self.assertEqual(sync_resp.data['distributor']['id'], self.distributor.id)
+        self.assertIn('status', sync_resp.data)
+        self.assertIn('is_online', sync_resp.data)
+        self.assertIn('sim_details', sync_resp.data)
+
+

@@ -28,6 +28,9 @@ User = get_user_model()
 class DeviceSerializer(serializers.ModelSerializer):
     customer_details = serializers.SerializerMethodField(read_only=True)
     retailer_details = serializers.SerializerMethodField(read_only=True)
+    distributor_details = serializers.SerializerMethodField(read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    emi_status = serializers.SerializerMethodField(read_only=True)
     is_online = serializers.ReadOnlyField()
     activation_key_string = serializers.CharField(write_only=True, required=False, allow_blank=True)
     emi_contract_id = serializers.IntegerField(write_only=True, required=False)
@@ -45,6 +48,7 @@ class DeviceSerializer(serializers.ModelSerializer):
             'customer_details',
             'retailer',
             'retailer_details',
+            'distributor_details',
             'device_category',
             'os_type',
             'device_state',
@@ -59,10 +63,12 @@ class DeviceSerializer(serializers.ModelSerializer):
             'activation_key_string',
             'emi_contract',
             'emi_contract_id',
+            'emi_status',
             'loan_provider',
             'loan_provider_other',
             'loan_account_number',
             'status',
+            'status_display',
             'is_online',
             'is_activated',
             'activated_at',
@@ -126,7 +132,8 @@ class DeviceSerializer(serializers.ModelSerializer):
             'updated_at'
         ]
         read_only_fields = [
-            'id', 'retailer', 'activation_key', 'emi_contract', 'offline_unlock_code',
+            'id', 'retailer', 'distributor_details', 'status_display', 'emi_status',
+            'activation_key', 'emi_contract', 'offline_unlock_code',
             'last_online_at', 'ip_address', 'last_location_at',
             'sim_changed', 'sim_change_detected_at', 'sim_history', 'sim_details',
             'created_at', 'updated_at'
@@ -201,6 +208,25 @@ class DeviceSerializer(serializers.ModelSerializer):
                 'city': r.city
             }
         return None
+
+    def get_distributor_details(self, obj):
+        if obj.retailer and obj.retailer.parent:
+            d = obj.retailer.parent
+            name = f"{d.first_name} {d.last_name}".strip() or d.username
+            return {
+                'id': d.id,
+                'name': name,
+                'username': d.username,
+                'role': d.role,
+                'role_display': d.get_role_display(),
+                'business_name': d.business_name or '',
+                'mobile_number': d.mobile_number or '',
+                'city': d.city or ''
+            }
+        return None
+
+    def get_emi_status(self, obj):
+        return obj.emi_contract.status if obj.emi_contract else None
 
     def validate(self, attrs):
         # 1. Handle imei2 alias (maps imei2 -> secondary_imei)

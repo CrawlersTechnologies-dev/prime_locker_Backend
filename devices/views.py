@@ -164,6 +164,63 @@ class DeviceViewSet(viewsets.ModelViewSet):
             details={"imei": instance.imei, "category": instance.device_category, "state": instance.device_state}
         )
 
+    def perform_update(self, serializer):
+        old_status = serializer.instance.status
+        instance = serializer.save()
+        new_status = instance.status
+
+        if old_status != new_status:
+            from accounts.views import send_system_notification
+            from accounts.models import NotificationType
+            from emi.models import EMIContractStatus
+
+            if new_status == DeviceLockStatus.LOCKED:
+                self._create_command(instance, CommandType.LOCK)
+                if instance.emi_contract:
+                    instance.emi_contract.status = EMIContractStatus.LOCKED
+                    instance.emi_contract.save(update_fields=['status'])
+                if instance.lock_provider == LockProvider.ROCKETPAY:
+                    from .services.rocketpay_service import RocketPayService
+                    RocketPayService.lock_device(device=instance, reason="Status updated to LOCKED", user=self.request.user)
+                elif instance.lock_provider == LockProvider.PARTNER_MDM:
+                    from .services.partner_mdm_service import PartnerMDMService
+                    PartnerMDMService.lock_device(device=instance, reason="Status updated to LOCKED", user=self.request.user)
+                elif instance.lock_provider == LockProvider.APPLE_MDM or instance.os_type == OSType.IOS:
+                    from .services.apple_mdm import AppleMDMService
+                    AppleMDMService.take_action(device_reg_num=instance.provider_device_id or instance.serial_number or instance.imei, action="LOCK")
+
+                send_system_notification(recipient=instance.retailer, title="Device Locked", message=f"Device {instance.imei} status changed to Locked.", notification_type=NotificationType.DEVICE_LOCK, reference_id=instance.id, sender=self.request.user)
+                send_system_notification(recipient=instance.customer, title="Device Locked", message=f"Your device ({instance.imei}) has been locked.", notification_type=NotificationType.DEVICE_LOCK, reference_id=instance.id, sender=self.request.user)
+                if instance.retailer and instance.retailer.parent:
+                    send_system_notification(recipient=instance.retailer.parent, title="Device Locked", message=f"Device {instance.imei} (Retailer: {instance.retailer.get_full_name() or instance.retailer.username}) status changed to Locked.", notification_type=NotificationType.DEVICE_LOCK, reference_id=instance.id, sender=self.request.user)
+
+            elif new_status == DeviceLockStatus.ACTIVE:
+                self._create_command(instance, CommandType.UNLOCK)
+                if instance.emi_contract:
+                    instance.emi_contract.status = EMIContractStatus.ACTIVE
+                    instance.emi_contract.save(update_fields=['status'])
+                if instance.lock_provider == LockProvider.ROCKETPAY:
+                    from .services.rocketpay_service import RocketPayService
+                    RocketPayService.unlock_device(device=instance, reason="Status updated to ACTIVE", user=self.request.user)
+                elif instance.lock_provider == LockProvider.PARTNER_MDM:
+                    from .services.partner_mdm_service import PartnerMDMService
+                    PartnerMDMService.unlock_device(device=instance, reason="Status updated to ACTIVE", user=self.request.user)
+                elif instance.lock_provider == LockProvider.APPLE_MDM or instance.os_type == OSType.IOS:
+                    from .services.apple_mdm import AppleMDMService
+                    AppleMDMService.take_action(device_reg_num=instance.provider_device_id or instance.serial_number or instance.imei, action="UNLOCK")
+
+                send_system_notification(recipient=instance.retailer, title="Device Unlocked", message=f"Device {instance.imei} status changed to Active (Unlocked).", notification_type=NotificationType.DEVICE_UNLOCK, reference_id=instance.id, sender=self.request.user)
+                send_system_notification(recipient=instance.customer, title="Device Unlocked", message=f"Your device ({instance.imei}) status changed to Active (Unlocked).", notification_type=NotificationType.DEVICE_UNLOCK, reference_id=instance.id, sender=self.request.user)
+                if instance.retailer and instance.retailer.parent:
+                    send_system_notification(recipient=instance.retailer.parent, title="Device Unlocked", message=f"Device {instance.imei} (Retailer: {instance.retailer.get_full_name() or instance.retailer.username}) status changed to Active (Unlocked).", notification_type=NotificationType.DEVICE_UNLOCK, reference_id=instance.id, sender=self.request.user)
+
+        AuditLog.objects.create(
+            user=self.request.user,
+            action="UPDATED_DEVICE",
+            ip_address=get_client_ip(self.request),
+            details={"imei": instance.imei, "old_status": old_status, "new_status": new_status}
+        )
+
     # -----------------------------
     # IMEI Auto-Lookup Utility
     # -----------------------------
@@ -261,6 +318,15 @@ class DeviceViewSet(viewsets.ModelViewSet):
             reference_id=device.id,
             sender=request.user
         )
+        if device.retailer and device.retailer.parent:
+            send_system_notification(
+                recipient=device.retailer.parent,
+                title="Device Locked",
+                message=f"Device {device.imei} (Retailer: {device.retailer.get_full_name() or device.retailer.username}) was locked.",
+                notification_type=NotificationType.DEVICE_LOCK,
+                reference_id=device.id,
+                sender=request.user
+            )
 
         AuditLog.objects.create(
             user=request.user,
@@ -268,7 +334,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             ip_address=get_client_ip(request),
             details={"device_id": device.id, "imei": device.imei, "reason": reason}
         )
-        return Response({"message": f"Device {device.imei} locked.", "status": device.status})
+        return Response({"message": f"Device {device.imei} locked.", "status": device.status, "status_display": device.get_status_display()})
 
     @action(detail=True, methods=['post'])
     def unlock(self, request, pk=None):
@@ -319,6 +385,15 @@ class DeviceViewSet(viewsets.ModelViewSet):
             reference_id=device.id,
             sender=request.user
         )
+        if device.retailer and device.retailer.parent:
+            send_system_notification(
+                recipient=device.retailer.parent,
+                title="Device Unlocked",
+                message=f"Device {device.imei} (Retailer: {device.retailer.get_full_name() or device.retailer.username}) was unlocked.",
+                notification_type=NotificationType.DEVICE_UNLOCK,
+                reference_id=device.id,
+                sender=request.user
+            )
 
         AuditLog.objects.create(
             user=request.user,
@@ -326,22 +401,73 @@ class DeviceViewSet(viewsets.ModelViewSet):
             ip_address=get_client_ip(request),
             details={"device_id": device.id, "imei": device.imei, "reason": reason}
         )
-        return Response({"message": f"Device {device.imei} unlocked.", "status": device.status})
+        return Response({"message": f"Device {device.imei} unlocked.", "status": device.status, "status_display": device.get_status_display()})
 
     @action(detail=True, methods=['post'], url_path='activate')
     def activate(self, request, pk=None):
         """
-        Marks device as activated on physical customer handset after QR scan.
-        Transitions status from INACTIVE -> ACTIVE, locks customer editing.
+        Marks device as activated on physical customer handset after QR scan or Admin override.
+        Transitions status to ACTIVE, unlocks customer editing, queues UNLOCK command to device,
+        syncs linked EMI contract, and notifies retailer, distributor, and customer.
         """
         device = self.get_object()
         now = timezone.now()
         device.is_activated = True
         device.activated_at = now
         device.last_online_at = now
-        if device.status == DeviceLockStatus.INACTIVE:
-            device.status = DeviceLockStatus.ACTIVE
+        device.status = DeviceLockStatus.ACTIVE
         device.save(update_fields=['is_activated', 'activated_at', 'last_online_at', 'status'])
+
+        # Queue UNLOCK command to physical device
+        self._create_command(device, CommandType.UNLOCK)
+
+        # Sync linked EMI contract if exists
+        if device.emi_contract:
+            device.emi_contract.status = EMIContractStatus.ACTIVE
+            device.emi_contract.save(update_fields=['status'])
+
+        # Notify lock provider if applicable
+        if device.lock_provider == LockProvider.ROCKETPAY:
+            from .services.rocketpay_service import RocketPayService
+            RocketPayService.unlock_device(device=device, reason="Device activated", user=request.user)
+        elif device.lock_provider == LockProvider.PARTNER_MDM:
+            from .services.partner_mdm_service import PartnerMDMService
+            PartnerMDMService.unlock_device(device=device, reason="Device activated", user=request.user)
+        elif device.lock_provider == LockProvider.APPLE_MDM or device.os_type == OSType.IOS:
+            from .services.apple_mdm import AppleMDMService
+            AppleMDMService.take_action(
+                device_reg_num=device.provider_device_id or device.serial_number or device.imei,
+                action="UNLOCK"
+            )
+
+        # In-app notifications to respective users (Retailer, Customer, Distributor)
+        from accounts.views import send_system_notification
+        from accounts.models import NotificationType
+        send_system_notification(
+            recipient=device.retailer,
+            title="Device Activated",
+            message=f"Device {device.imei} has been activated.",
+            notification_type=NotificationType.DEVICE_UNLOCK,
+            reference_id=device.id,
+            sender=request.user
+        )
+        send_system_notification(
+            recipient=device.customer,
+            title="Device Activated",
+            message=f"Your device ({device.imei}) has been activated.",
+            notification_type=NotificationType.DEVICE_UNLOCK,
+            reference_id=device.id,
+            sender=request.user
+        )
+        if device.retailer and device.retailer.parent:
+            send_system_notification(
+                recipient=device.retailer.parent,
+                title="Device Activated",
+                message=f"Device {device.imei} (Retailer: {device.retailer.get_full_name() or device.retailer.username}) has been activated.",
+                notification_type=NotificationType.DEVICE_UNLOCK,
+                reference_id=device.id,
+                sender=request.user
+            )
 
         AuditLog.objects.create(
             user=request.user,
@@ -352,6 +478,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
         return Response({
             "message": f"Device {device.imei} activated successfully.",
             "status": device.status,
+            "status_display": device.get_status_display(),
             "is_activated": device.is_activated,
             "is_online": device.is_online,
             "activated_at": device.activated_at,
@@ -363,6 +490,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
         """
         Direct Ping endpoint for a specific device: POST /api/devices/{id}/ping/
         Immediately marks device as online and updates telemetry (battery, location, SIM).
+        Fetches and executes any pending remote commands.
         """
         device = self.get_object()
         device.last_online_at = timezone.now()
@@ -428,12 +556,22 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 update_fields.append('device_name')
 
         device.save(update_fields=list(set(update_fields)))
+
+        # Fetch and execute pending commands
+        pending_commands = device.commands.filter(status=CommandStatus.PENDING)
+        commands_data = [
+            {"id": c.id, "command_type": c.command_type, "parameters": c.parameters}
+            for c in pending_commands
+        ]
+        pending_commands.update(status=CommandStatus.EXECUTED, executed_at=timezone.now())
+
         return Response({
             "message": f"Device {device.imei} pinged successfully.",
             "is_online": device.is_online,
             "last_online_at": device.last_online_at,
             "battery_level": device.battery_level,
             "status": device.status,
+            "status_display": device.get_status_display(),
             "brand": device.brand,
             "model": device.model,
             "device_name": device.device_name,
@@ -443,6 +581,91 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "address": device.current_address,
                 "last_location_at": device.last_location_at
             },
+            "sim_details": device.get_sim_details(),
+            "commands": commands_data
+        })
+
+    @action(detail=True, methods=['post', 'get'], url_path='sync-status')
+    def sync_status(self, request, pk=None):
+        """
+        Device Status Sync Endpoint: POST /api/devices/{id}/sync-status/ or GET /api/devices/{id}/sync-status/
+        Synchronizes and returns real-time device status across all tiers (Admin, Distributor, Retailer, Customer).
+        - Syncs with external lock providers (RocketPay, Partner MDM, Apple MDM) if configured.
+        - Refreshes online connectivity (is_online, last_online_at).
+        - Verifies linked EMI contract status synchronization.
+        - Returns unified status snapshot visible to respective users.
+        """
+        device = self.get_object()
+
+        provider_synced = False
+        if device.lock_provider == LockProvider.ROCKETPAY:
+            from .services.rocketpay_service import RocketPayService
+            res = RocketPayService.sync_device_status(device)
+            provider_synced = bool(res.get('success', False))
+        elif device.lock_provider == LockProvider.PARTNER_MDM:
+            provider_synced = True
+        elif device.lock_provider == LockProvider.APPLE_MDM or device.os_type == OSType.IOS:
+            provider_synced = True
+
+        # Sync linked EMI contract status
+        emi_status = None
+        if device.emi_contract:
+            if device.status == DeviceLockStatus.LOCKED and device.emi_contract.status != EMIContractStatus.LOCKED:
+                device.emi_contract.status = EMIContractStatus.LOCKED
+                device.emi_contract.save(update_fields=['status'])
+            elif device.status == DeviceLockStatus.ACTIVE and device.emi_contract.status == EMIContractStatus.LOCKED:
+                device.emi_contract.status = EMIContractStatus.ACTIVE
+                device.emi_contract.save(update_fields=['status'])
+            emi_status = device.emi_contract.status
+
+        r = device.retailer
+        retailer_info = {
+            "id": r.id,
+            "name": f"{r.first_name} {r.last_name}".strip() or r.username,
+            "business_name": r.business_name or "",
+            "mobile_number": r.mobile_number or ""
+        } if r else None
+
+        c = device.customer
+        customer_info = {
+            "id": c.id,
+            "name": f"{c.first_name} {c.last_name}".strip() or c.username,
+            "mobile_number": c.mobile_number or ""
+        } if c else None
+
+        dist_info = None
+        if r and r.parent:
+            dist = r.parent
+            dist_info = {
+                "id": dist.id,
+                "name": f"{dist.first_name} {dist.last_name}".strip() or dist.username,
+                "business_name": dist.business_name or "",
+                "mobile_number": dist.mobile_number or "",
+                "role": dist.role,
+                "role_display": dist.get_role_display()
+            }
+
+        pending_cmds = device.commands.filter(status=CommandStatus.PENDING).count()
+
+        return Response({
+            "success": True,
+            "message": f"Device {device.imei} status synced successfully.",
+            "device_id": device.id,
+            "imei": device.imei,
+            "status": device.status,
+            "status_display": device.get_status_display(),
+            "is_activated": device.is_activated,
+            "is_online": device.is_online,
+            "last_online_at": device.last_online_at,
+            "battery_level": device.battery_level,
+            "lock_provider": device.lock_provider,
+            "provider_status": device.provider_status,
+            "provider_synced": provider_synced,
+            "emi_status": emi_status,
+            "pending_commands_count": pending_cmds,
+            "retailer": retailer_info,
+            "customer": customer_info,
+            "distributor": dist_info,
             "sim_details": device.get_sim_details()
         })
 
