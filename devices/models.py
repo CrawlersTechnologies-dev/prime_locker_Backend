@@ -212,9 +212,16 @@ class Device(models.Model):
     wallpaper_locked = models.BooleanField(default=False)
     custom_wallpaper = models.FileField(upload_to='device_wallpapers/', null=True, blank=True)
     custom_wallpaper_url = models.URLField(blank=True, null=True)
+    previous_wallpaper_url = models.URLField(max_length=500, blank=True, null=True)
+    wallpaper_history = models.JSONField(default=list, blank=True)
     lock_message = models.TextField(
         default="This device is locked due to overdue payment. Please contact your retailer to restore access."
     )
+
+    # Automatic Unlock & Sync Metadata
+    last_unlocked_at = models.DateTimeField(null=True, blank=True)
+    last_unlock_method = models.CharField(max_length=60, blank=True, null=True)
+    last_unlock_status = models.CharField(max_length=30, blank=True, null=True)
     
     # Emergency Offline Unlock Code
     offline_unlock_code = models.CharField(max_length=16, default=generate_offline_code)
@@ -292,10 +299,18 @@ class Device(models.Model):
 
     @property
     def is_online(self):
-        """Device is considered online if it pinged the backend within the last 15 minutes"""
+        """Device is considered online if it pinged the backend within the last 3 minutes"""
         if not self.last_online_at:
             return False
-        return (timezone.now() - self.last_online_at) <= timedelta(minutes=15)
+        return (timezone.now() - self.last_online_at) <= timedelta(minutes=3)
+
+    @property
+    def connectivity_status(self):
+        return 'ONLINE' if self.is_online else 'OFFLINE'
+
+    @property
+    def indicator_color(self):
+        return 'GREEN' if self.is_online else 'RED'
 
 
 class DeviceCommand(models.Model):
@@ -546,6 +561,56 @@ class CodeReuseRequest(models.Model):
 
     def __str__(self):
         return f"CodeReuseRequest #{self.id} for {self.device.imei} ({self.status})"
+
+
+class DeviceFeatureCapability(models.Model):
+    """
+    Stores per-device dynamic platform capability status across Android MDM,
+    Google DLC Locker, and Apple iOS MDM.
+    Tracks SUPPORTED, ACTIVATED, and WORKING independently for every feature.
+    """
+    device = models.ForeignKey(Device, on_delete=models.CASCADE, related_name='feature_capabilities')
+    platform = models.CharField(max_length=20, db_index=True)  # ANDROID, DLC, IOS
+    feature_key = models.CharField(max_length=60, db_index=True)
+    feature_label = models.CharField(max_length=120)
+    supported = models.BooleanField(default=False)
+    activated = models.BooleanField(default=False)
+    working = models.BooleanField(default=False)
+    details = models.JSONField(default=dict, blank=True)
+    last_checked_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('device', 'platform', 'feature_key')
+        ordering = ['platform', 'feature_key']
+
+    def __str__(self):
+        return f"{self.device.imei} [{self.platform}] {self.feature_key}"
+
+
+class SIMChangeAlertLog(models.Model):
+    """
+    Tracks SIM swap / removal / dual-SIM change alerts with deduplication and
+    SMS delivery status tracking. Sensitive ICCID/IMSI identifiers are always masked.
+    """
+    device = models.ForeignKey(Device, on_delete=models.CASCADE, related_name='sim_alert_logs')
+    retailer = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='sim_alert_logs')
+    customer = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='customer_sim_alerts')
+    slot = models.PositiveSmallIntegerField(default=1)
+    event_type = models.CharField(max_length=30, default='SIM_REPLACED')  # SIM_REPLACED, SIM_REMOVED, SLOT_CHANGED
+    old_sim_summary = models.CharField(max_length=150, blank=True, default='')
+    new_sim_summary = models.CharField(max_length=150, blank=True, default='')
+    dedup_key = models.CharField(max_length=255, db_index=True)
+    retailer_mobile = models.CharField(max_length=20, blank=True, default='')
+    sms_status = models.CharField(max_length=30, default='PENDING')  # PENDING, SENT, SIMULATED, FAILED, SKIPPED
+    sms_provider_response = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"SIMAlert #{self.id} ({self.event_type}) on {self.device.imei}"
+
 
 
 

@@ -146,11 +146,29 @@ class DeviceViewSet(viewsets.ModelViewSet):
 
         online_filter = self.request.query_params.get('is_online')
         if online_filter is not None:
-            cutoff = timezone.now() - timedelta(minutes=15)
+            cutoff = timezone.now() - timedelta(minutes=3)
             if online_filter.lower() in ['true', '1']:
                 qs = qs.filter(last_online_at__gte=cutoff)
             else:
                 qs = qs.filter(Q(last_online_at__isnull=True) | Q(last_online_at__lt=cutoff))
+
+        conn_filter = self.request.query_params.get('connectivity_status')
+        if conn_filter:
+            cutoff = timezone.now() - timedelta(minutes=3)
+            if conn_filter.upper() == 'ONLINE':
+                qs = qs.filter(last_online_at__gte=cutoff)
+            elif conn_filter.upper() == 'OFFLINE':
+                qs = qs.filter(Q(last_online_at__isnull=True) | Q(last_online_at__lt=cutoff))
+
+        activation_period = (self.request.query_params.get('activation_period') or '').strip().lower()
+        if activation_period == 'today':
+            today_dt = timezone.localdate()
+            qs = qs.filter(is_activated=True, activated_at__date=today_dt).distinct()
+        elif activation_period in ('monthly', 'month'):
+            today_dt = timezone.localdate()
+            m = int(self.request.query_params.get('month') or today_dt.month)
+            y = int(self.request.query_params.get('year') or today_dt.year)
+            qs = qs.filter(is_activated=True, activated_at__year=y, activated_at__month=m).distinct()
 
         return qs
 
@@ -240,6 +258,10 @@ class DeviceViewSet(viewsets.ModelViewSet):
     # Remote MDM Commands
     # -----------------------------
     def _create_command(self, device, command_type, params=None):
+        if command_type in (CommandType.LOCK, CommandType.UNLOCK):
+            from .services.sync_helpers import supersede_pending_lock_commands
+            supersede_pending_lock_commands(device, command_types=(CommandType.LOCK, CommandType.UNLOCK))
+
         cmd = DeviceCommand.objects.create(
             device=device,
             command_type=command_type,
@@ -334,7 +356,16 @@ class DeviceViewSet(viewsets.ModelViewSet):
             ip_address=get_client_ip(request),
             details={"device_id": device.id, "imei": device.imei, "reason": reason}
         )
-        return Response({"message": f"Device {device.imei} locked.", "status": device.status, "status_display": device.get_status_display()})
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="DEVICE_LOCKED", extra={"reason": reason})
+        return Response({
+            "message": f"Device {device.imei} locked.",
+            "status": device.status,
+            "lock_status": "LOCKED",
+            "is_locked": True,
+            "lock_button_on": True,
+            "status_display": device.get_status_display(),
+        })
 
     @action(detail=True, methods=['post'])
     def unlock(self, request, pk=None):
@@ -342,66 +373,33 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if denied:
             return denied
         device = self.get_object()
-        device.status = DeviceLockStatus.ACTIVE
-        device.save(update_fields=['status'])
-        self._create_command(device, CommandType.UNLOCK)
-
-        if device.emi_contract:
-            device.emi_contract.status = EMIContractStatus.ACTIVE
-            device.emi_contract.save(update_fields=['status'])
-
         reason = request.data.get('reason', '').strip()
-
-        # Section B: Trigger RocketPay OEM DLC Unlock if device is controlled by RocketPay
-        if device.lock_provider == LockProvider.ROCKETPAY:
-            from .services.rocketpay_service import RocketPayService
-            RocketPayService.unlock_device(device=device, reason=reason or "Remote unlock from dashboard", user=request.user)
-        elif device.lock_provider == LockProvider.PARTNER_MDM:
-            from .services.partner_mdm_service import PartnerMDMService
-            PartnerMDMService.unlock_device(device=device, reason=reason or "Remote unlock from dashboard", user=request.user)
-        elif device.lock_provider == LockProvider.APPLE_MDM or device.os_type == OSType.IOS:
-            from .services.apple_mdm import AppleMDMService
-            AppleMDMService.take_action(
-                device_reg_num=device.provider_device_id or device.serial_number or device.imei,
-                action="UNLOCK"
-            )
-
-        # In-app notifications (M9)
-        from accounts.views import send_system_notification
-        from accounts.models import NotificationType
-        send_system_notification(
-            recipient=device.retailer,
-            title="Device Unlocked",
-            message=f"Device {device.imei} was unlocked.",
-            notification_type=NotificationType.DEVICE_UNLOCK,
-            reference_id=device.id,
-            sender=request.user
+        from accounts.models import is_company_user
+        method = request.data.get('unlock_method') or (
+            'Admin Panel' if is_company_user(request.user) else 'Retailer App'
         )
-        send_system_notification(
-            recipient=device.customer,
-            title="Device Unlocked",
-            message=f"Your device ({device.imei}) has been unlocked.",
-            notification_type=NotificationType.DEVICE_UNLOCK,
-            reference_id=device.id,
-            sender=request.user
-        )
-        if device.retailer and device.retailer.parent:
-            send_system_notification(
-                recipient=device.retailer.parent,
-                title="Device Unlocked",
-                message=f"Device {device.imei} (Retailer: {device.retailer.get_full_name() or device.retailer.username}) was unlocked.",
-                notification_type=NotificationType.DEVICE_UNLOCK,
-                reference_id=device.id,
-                sender=request.user
-            )
-
-        AuditLog.objects.create(
-            user=request.user,
-            action="REMOTE_UNLOCK_DEVICE",
+        from .services.sync_helpers import dispatch_unlock_to_device
+        cmd, _ = dispatch_unlock_to_device(
+            device=device,
+            method=method,
+            actor=request.user,
+            reason=reason or "Remote unlock from dashboard",
             ip_address=get_client_ip(request),
-            details={"device_id": device.id, "imei": device.imei, "reason": reason}
+            instant_executed=False,
         )
-        return Response({"message": f"Device {device.imei} unlocked.", "status": device.status, "status_display": device.get_status_display()})
+        device.refresh_from_db()
+        return Response({
+            "message": f"Device {device.imei} unlocked.",
+            "status": device.status,
+            "lock_status": "UNLOCKED",
+            "is_locked": False,
+            "lock_button_on": False,
+            "unlock_status": device.last_unlock_status or "SUCCESS",
+            "unlock_method": device.last_unlock_method or method,
+            "unlocked_at": device.last_unlocked_at,
+            "command_id": cmd.id,
+            "status_display": device.get_status_display(),
+        })
 
     @action(detail=True, methods=['post'], url_path='activate')
     def activate(self, request, pk=None):
@@ -416,7 +414,13 @@ class DeviceViewSet(viewsets.ModelViewSet):
         device.activated_at = now
         device.last_online_at = now
         device.status = DeviceLockStatus.ACTIVE
-        device.save(update_fields=['is_activated', 'activated_at', 'last_online_at', 'status'])
+        device.last_unlocked_at = now
+        device.last_unlock_method = 'Device Activation'
+        device.last_unlock_status = 'SUCCESS'
+        device.save(update_fields=[
+            'is_activated', 'activated_at', 'last_online_at', 'status',
+            'last_unlocked_at', 'last_unlock_method', 'last_unlock_status',
+        ])
 
         # Queue UNLOCK command to physical device
         self._create_command(device, CommandType.UNLOCK)
@@ -440,34 +444,17 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 action="UNLOCK"
             )
 
-        # In-app notifications to respective users (Retailer, Customer, Distributor)
-        from accounts.views import send_system_notification
+        # In-app notifications to respective users (Retailer, Customer, Distributor, Super Distributor)
+        from .services.sync_helpers import notify_device_hierarchy
         from accounts.models import NotificationType
-        send_system_notification(
-            recipient=device.retailer,
+        notify_device_hierarchy(
+            device=device,
             title="Device Activated",
             message=f"Device {device.imei} has been activated.",
             notification_type=NotificationType.DEVICE_UNLOCK,
-            reference_id=device.id,
-            sender=request.user
+            sender=request.user,
+            include_admins=False,
         )
-        send_system_notification(
-            recipient=device.customer,
-            title="Device Activated",
-            message=f"Your device ({device.imei}) has been activated.",
-            notification_type=NotificationType.DEVICE_UNLOCK,
-            reference_id=device.id,
-            sender=request.user
-        )
-        if device.retailer and device.retailer.parent:
-            send_system_notification(
-                recipient=device.retailer.parent,
-                title="Device Activated",
-                message=f"Device {device.imei} (Retailer: {device.retailer.get_full_name() or device.retailer.username}) has been activated.",
-                notification_type=NotificationType.DEVICE_UNLOCK,
-                reference_id=device.id,
-                sender=request.user
-            )
 
         AuditLog.objects.create(
             user=request.user,
@@ -475,12 +462,19 @@ class DeviceViewSet(viewsets.ModelViewSet):
             ip_address=get_client_ip(request),
             details={"device_id": device.id, "imei": device.imei}
         )
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="DEVICE_ACTIVATED")
         return Response({
             "message": f"Device {device.imei} activated successfully.",
             "status": device.status,
+            "lock_status": "UNLOCKED",
+            "is_locked": False,
+            "lock_button_on": False,
             "status_display": device.get_status_display(),
             "is_activated": device.is_activated,
             "is_online": device.is_online,
+            "connectivity_status": device.connectivity_status,
+            "indicator_color": device.indicator_color,
             "activated_at": device.activated_at,
             "last_online_at": device.last_online_at
         })
@@ -540,13 +534,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         reported_brand = request.data.get('brand') or request.query_params.get('brand')
         reported_name = request.data.get('device_name') or request.query_params.get('device_name')
         if reported_model:
-            is_generic = (
-                not device.model or
-                str(device.model).startswith('Model TAC-') or
-                str(device.model).startswith('Model 35') or
-                device.model in ('Unknown', 'Android Device')
-            )
-            if is_generic:
+            from .imei_lookup import is_placeholder_device_name
+            if is_placeholder_device_name(brand=device.brand, model=device.model, device_name=device.device_name):
                 device.model = str(reported_model).strip()
                 update_fields.append('model')
                 if reported_brand:
@@ -565,12 +554,21 @@ class DeviceViewSet(viewsets.ModelViewSet):
         ]
         pending_commands.update(status=CommandStatus.EXECUTED, executed_at=timezone.now())
 
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="DEVICE_PING")
+
         return Response({
             "message": f"Device {device.imei} pinged successfully.",
             "is_online": device.is_online,
+            "connectivity_status": device.connectivity_status,
+            "indicator_color": device.indicator_color,
+            "last_seen_at": device.last_online_at,
             "last_online_at": device.last_online_at,
             "battery_level": device.battery_level,
             "status": device.status,
+            "lock_status": "LOCKED" if device.status == DeviceLockStatus.LOCKED else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status),
+            "is_locked": device.status == DeviceLockStatus.LOCKED,
+            "lock_button_on": device.status == DeviceLockStatus.LOCKED,
             "status_display": device.get_status_display(),
             "brand": device.brand,
             "model": device.model,
@@ -590,10 +588,6 @@ class DeviceViewSet(viewsets.ModelViewSet):
         """
         Device Status Sync Endpoint: POST /api/devices/{id}/sync-status/ or GET /api/devices/{id}/sync-status/
         Synchronizes and returns real-time device status across all tiers (Admin, Distributor, Retailer, Customer).
-        - Syncs with external lock providers (RocketPay, Partner MDM, Apple MDM) if configured.
-        - Refreshes online connectivity (is_online, last_online_at).
-        - Verifies linked EMI contract status synchronization.
-        - Returns unified status snapshot visible to respective users.
         """
         device = self.get_object()
 
@@ -617,6 +611,13 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 device.emi_contract.status = EMIContractStatus.ACTIVE
                 device.emi_contract.save(update_fields=['status'])
             emi_status = device.emi_contract.status
+
+        # Refresh dynamic platform capabilities
+        from .services.capability_detector import detect_and_sync_capabilities
+        try:
+            cap_summary = detect_and_sync_capabilities(device)
+        except Exception:
+            cap_summary = None
 
         r = device.retailer
         retailer_info = {
@@ -646,6 +647,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
             }
 
         pending_cmds = device.commands.filter(status=CommandStatus.PENDING).count()
+        is_locked = (device.status == DeviceLockStatus.LOCKED)
+        lock_status = "LOCKED" if is_locked else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status)
 
         return Response({
             "success": True,
@@ -653,20 +656,31 @@ class DeviceViewSet(viewsets.ModelViewSet):
             "device_id": device.id,
             "imei": device.imei,
             "status": device.status,
+            "lock_status": lock_status,
+            "is_locked": is_locked,
+            "lock_button_on": is_locked,
             "status_display": device.get_status_display(),
+            "last_unlocked_at": device.last_unlocked_at,
+            "last_unlock_method": device.last_unlock_method,
+            "last_unlock_status": device.last_unlock_status,
             "is_activated": device.is_activated,
             "is_online": device.is_online,
+            "connectivity_status": device.connectivity_status,
+            "indicator_color": device.indicator_color,
+            "last_seen_at": device.last_online_at,
             "last_online_at": device.last_online_at,
             "battery_level": device.battery_level,
             "lock_provider": device.lock_provider,
             "provider_status": device.provider_status,
             "provider_synced": provider_synced,
+            "emi_schedule_exists": bool(device.emi_contract_id),
             "emi_status": emi_status,
             "pending_commands_count": pending_cmds,
             "retailer": retailer_info,
             "customer": customer_info,
             "distributor": dist_info,
-            "sim_details": device.get_sim_details()
+            "sim_details": device.get_sim_details(),
+            "capabilities_summary": cap_summary,
         })
 
     @action(detail=True, methods=['post'], url_path='uninstall')
@@ -845,6 +859,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 "command_type": c.command_type,
                 "command_type_display": c.get_command_type_display(),
                 "status": c.status,
+                "status_label": "Waiting for device" if c.status == CommandStatus.PENDING else ("Success" if c.status == CommandStatus.EXECUTED else "Failed"),
                 "parameters": c.parameters,
                 "issued_by": {
                     "id": c.issued_by.id,
@@ -858,6 +873,124 @@ class DeviceViewSet(viewsets.ModelViewSet):
             for c in commands
         ]
         return Response({"device_imei": device.imei, "commands": results})
+
+    @action(detail=True, methods=['get'], url_path='recent-activity')
+    def recent_activity(self, request, pk=None):
+        """
+        Real-time Recent Activity Feed (Item 4):
+        GET /api/devices/{id}/recent-activity/
+        Returns unified lock/unlock/command/audit timeline with resolved status labels.
+        """
+        device = self.get_object()
+        commands = device.commands.select_related('issued_by').all()[:50]
+        activities = []
+        for c in commands:
+            action_label = "Unlock" if c.command_type == CommandType.UNLOCK else (
+                "Lock" if c.command_type == CommandType.LOCK else c.get_command_type_display()
+            )
+            if c.status == CommandStatus.PENDING:
+                status_text = f"{action_label} (waiting for the device)"
+            elif c.status == CommandStatus.EXECUTED:
+                status_text = f"{action_label} (completed)"
+            else:
+                status_text = f"{action_label} (failed)"
+
+            activities.append({
+                "id": c.id,
+                "command_type": c.command_type,
+                "action_label": action_label,
+                "status": c.status,
+                "status_text": status_text,
+                "method": (c.parameters or {}).get('method') or 'Remote Command',
+                "issued_by": c.issued_by.username if c.issued_by else "System",
+                "created_at": c.created_at,
+                "executed_at": c.executed_at,
+                "error_message": c.error_message,
+            })
+
+        return Response({
+            "device_id": device.id,
+            "imei": device.imei,
+            "current_status": device.status,
+            "lock_status": "LOCKED" if device.status == DeviceLockStatus.LOCKED else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status),
+            "last_unlocked_at": device.last_unlocked_at,
+            "last_unlock_method": device.last_unlock_method,
+            "last_unlock_status": device.last_unlock_status,
+            "activities": activities,
+        })
+
+    @action(detail=True, methods=['post'], url_path='command-ack')
+    def command_ack(self, request, pk=None):
+        """
+        Customer Device acknowledges execution (or failure) of a pending DeviceCommand.
+        POST /api/devices/{id}/command-ack/
+        Body: { "command_id": 12, "status": "EXECUTED" | "FAILED", "error_message": "" }
+        """
+        device = self.get_object()
+        cmd_id = request.data.get('command_id')
+        new_status = str(request.data.get('status', CommandStatus.EXECUTED)).strip().upper()
+        if new_status not in (CommandStatus.EXECUTED, CommandStatus.FAILED):
+            return Response({"detail": "Invalid status. Must be EXECUTED or FAILED."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if cmd_id:
+            cmd = device.commands.filter(id=cmd_id).first()
+        else:
+            cmd = device.commands.filter(status=CommandStatus.PENDING).first()
+
+        if not cmd:
+            return Response({"detail": "Matching command not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        now = timezone.now()
+        cmd.status = new_status
+        cmd.executed_at = now
+        cmd.error_message = str(request.data.get('error_message', '')).strip() or None
+        cmd.save(update_fields=['status', 'executed_at', 'error_message'])
+
+        if new_status == CommandStatus.EXECUTED:
+            if cmd.command_type == CommandType.LOCK:
+                device.status = DeviceLockStatus.LOCKED
+                device.save(update_fields=['status'])
+            elif cmd.command_type == CommandType.UNLOCK:
+                device.status = DeviceLockStatus.ACTIVE
+                device.last_unlocked_at = now
+                device.last_unlock_status = 'SUCCESS'
+                device.save(update_fields=['status', 'last_unlocked_at', 'last_unlock_status'])
+
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="COMMAND_ACK", extra={
+            "command_id": cmd.id,
+            "command_type": cmd.command_type,
+            "command_status": cmd.status,
+        })
+        return Response({
+            "success": True,
+            "command_id": cmd.id,
+            "command_type": cmd.command_type,
+            "status": cmd.status,
+            "executed_at": cmd.executed_at,
+            "device_status": device.status,
+        })
+
+    @action(detail=True, methods=['get'], url_path='features')
+    def features(self, request, pk=None):
+        """
+        Dynamic Feature Detection (Item 10A):
+        GET /api/devices/{id}/features/
+        """
+        device = self.get_object()
+        from .services.capability_detector import detect_and_sync_capabilities
+        return Response(detect_and_sync_capabilities(device))
+
+    @action(detail=True, methods=['post'], url_path='features/refresh')
+    def refresh_features(self, request, pk=None):
+        """
+        Refreshes and syncs platform capabilities from MDM/DLC provider.
+        POST /api/devices/{id}/features/refresh/
+        """
+        device = self.get_object()
+        from .services.capability_detector import detect_and_sync_capabilities
+        data = detect_and_sync_capabilities(device)
+        return Response({"success": True, "refreshed": True, **data})
 
     @action(detail=True, methods=['post'], url_path='controls')
     def set_controls(self, request, pk=None):
@@ -1185,29 +1318,19 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if isinstance(should_unlock, str):
             should_unlock = should_unlock.lower() in ('true', '1', 'yes')
 
+        unlocked_now = False
         if should_unlock and device.status == DeviceLockStatus.LOCKED:
-            device.status = DeviceLockStatus.ACTIVE
-            update_fields = ['status']
-            if getattr(device, 'phone_reset_detected', False):
-                device.phone_reset_detected = False
-                device.phone_reset_approved = False
-                update_fields.extend(['phone_reset_detected', 'phone_reset_approved'])
-            device.save(update_fields=update_fields)
-            self._create_command(device, CommandType.UNLOCK)
-            if device.emi_contract:
-                device.emi_contract.status = EMIContractStatus.ACTIVE
-                device.emi_contract.save(update_fields=['status'])
-
-            AuditLog.objects.create(
-                user=request.user,
-                action="OFFLINE_CODE_UNLOCKED",
+            from .services.sync_helpers import dispatch_unlock_to_device
+            dispatch_unlock_to_device(
+                device=device,
+                method='Unlock Code',
+                actor=request.user,
+                reason=f"Offline PIN unlock ({'MASTER_CODE' if is_master_match else 'OFFLINE_PIN'})",
                 ip_address=get_client_ip(request),
-                details={
-                    "device_id": device.id,
-                    "imei": device.imei,
-                    "unlocked_via": "MASTER_CODE" if is_master_match else "OFFLINE_PIN"
-                }
+                instant_executed=True,
             )
+            device.refresh_from_db()
+            unlocked_now = True
 
         return Response({
             "success": True,
@@ -1215,8 +1338,14 @@ class DeviceViewSet(viewsets.ModelViewSet):
             "device_id": device.id,
             "imei": device.imei,
             "device_status": device.status,
+            "lock_status": "LOCKED" if device.status == DeviceLockStatus.LOCKED else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status),
+            "is_locked": device.status == DeviceLockStatus.LOCKED,
+            "lock_button_on": device.status == DeviceLockStatus.LOCKED,
+            "unlock_status": "SUCCESS" if unlocked_now else device.last_unlock_status,
+            "unlock_method": "Unlock Code" if unlocked_now else device.last_unlock_method,
+            "unlocked_at": device.last_unlocked_at,
             "is_master_code": is_master_match,
-            "message": "Offline unlock code is valid." + (" Device has been unlocked." if should_unlock else "")
+            "message": "Offline unlock code is valid." + (" Device has been unlocked." if unlocked_now or should_unlock else "")
         })
 
     @action(detail=True, methods=['post'], url_path='flag-reset')
@@ -1786,9 +1915,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='set-wallpaper')
     def set_wallpaper(self, request, pk=None):
         """
-        Wallpaper Control (RP9):
-        Changes, locks, or customizes the lock wallpaper shown on the locked device.
-        RocketPay OEM DLC devices do not support wallpaper control (returns 400).
+        Wallpaper Control (RP9 + Item 15):
+        Changes, locks, or customizes the lock wallpaper shown on the locked device,
+        preserving wallpaper history for automatic restore on removal.
         """
         denied = self._block_customer(request)
         if denied:
@@ -1801,21 +1930,20 @@ class DeviceViewSet(viewsets.ModelViewSet):
             )
         wallpaper_url = request.data.get('wallpaper_url')
         lock_wallpaper = request.data.get('lock_wallpaper', True)
+        if isinstance(lock_wallpaper, str):
+            lock_wallpaper = lock_wallpaper.lower() in ('true', '1', 'yes')
 
         if 'wallpaper_file' in request.FILES:
             device.custom_wallpaper = request.FILES['wallpaper_file']
             device.save(update_fields=['custom_wallpaper'])
             wallpaper_url = request.build_absolute_uri(device.custom_wallpaper.url)
 
-        if wallpaper_url:
-            device.custom_wallpaper_url = wallpaper_url
+        if not wallpaper_url:
+            return Response({"detail": "Please provide 'wallpaper_url' or 'wallpaper_file'."}, status=status.HTTP_400_BAD_REQUEST)
 
-        device.wallpaper_locked = bool(lock_wallpaper)
-        device.save(update_fields=['custom_wallpaper_url', 'wallpaper_locked'])
-        self._create_command(device, CommandType.SET_WALLPAPER, {
-            "wallpaper_url": device.custom_wallpaper_url or wallpaper_url,
-            "wallpaper_locked": device.wallpaper_locked
-        })
+        from .services.sync_helpers import apply_wallpaper_to_device
+        apply_wallpaper_to_device(device, wallpaper_url, lock_wallpaper=lock_wallpaper, actor=request.user)
+
         AuditLog.objects.create(
             user=request.user,
             action="SET_DEVICE_WALLPAPER",
@@ -1825,7 +1953,38 @@ class DeviceViewSet(viewsets.ModelViewSet):
         return Response({
             "message": "Custom lock wallpaper updated and queued for device.",
             "wallpaper_url": device.custom_wallpaper_url,
+            "previous_wallpaper_url": device.previous_wallpaper_url,
             "wallpaper_locked": device.wallpaper_locked
+        })
+
+    @action(detail=True, methods=['post'], url_path='remove-wallpaper')
+    def remove_wallpaper(self, request, pk=None):
+        """
+        Wallpaper Restore System (Item 15):
+        Removes current wallpaper and automatically restores the last assigned non-blank wallpaper
+        so the customer device never displays a blank wallpaper.
+        POST /api/devices/{id}/remove-wallpaper/
+        """
+        device = self.get_object()
+        if device.lock_provider == LockProvider.ROCKETPAY:
+            return Response(
+                {"error": "Wallpaper control is not supported on RocketPay OEM DLC devices."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        from .services.sync_helpers import restore_last_wallpaper_on_device
+        restored, active_url, _ = restore_last_wallpaper_on_device(device, actor=request.user)
+        AuditLog.objects.create(
+            user=request.user,
+            action="RESTORE_DEVICE_WALLPAPER",
+            ip_address=get_client_ip(request),
+            details={"device_id": device.id, "restored": restored, "active_wallpaper_url": active_url}
+        )
+        return Response({
+            "success": True,
+            "restored_previous_wallpaper": restored,
+            "wallpaper_url": active_url,
+            "previous_wallpaper_url": device.previous_wallpaper_url,
+            "message": "Last assigned wallpaper restored automatically." if restored else "Retained active wallpaper to avoid blank screen."
         })
 
     @action(detail=True, methods=['get'], url_path='contacts')
@@ -2690,61 +2849,13 @@ class DeviceHeartbeatView(APIView):
         if 'synced_contacts' in serializer.validated_data:
             device.synced_contacts = serializer.validated_data['synced_contacts']
 
-        # Check for SIM swap / change
-        incoming_serial = serializer.validated_data.get('sim_serial')
-        incoming_operator = serializer.validated_data.get('sim_operator')
-        incoming_number = serializer.validated_data.get('sim_number')
-
-        sim_swap_detected = False
-        if device.sim_serial and incoming_serial and (device.sim_serial.strip() != incoming_serial.strip()):
-            sim_swap_detected = True
-        elif not device.sim_serial and device.sim_number and incoming_number and (device.sim_number.strip() != incoming_number.strip()):
-            sim_swap_detected = True
-
-        if sim_swap_detected:
-            device.sim_changed = True
-            device.sim_change_detected_at = timezone.now()
-            if not isinstance(device.sim_history, list):
-                device.sim_history = []
-            device.sim_history.append({
-                "timestamp": timezone.now().isoformat(),
-                "previous_sim": {
-                    "operator": device.sim_operator,
-                    "number": device.sim_number,
-                    "serial": device.sim_serial
-                },
-                "new_sim": {
-                    "operator": incoming_operator or device.sim_operator,
-                    "number": incoming_number or device.sim_number,
-                    "serial": incoming_serial or device.sim_serial
-                },
-                "reason": "SIM swap detected via device telemetry"
-            })
-            AuditLog.objects.create(
-                user=device.customer or device.retailer,
-                action="DEVICE_SIM_CHANGED",
-                ip_address=get_client_ip(request),
-                details={
-                    "device_id": device.id,
-                    "imei": device.imei,
-                    "previous_sim_operator": device.sim_operator,
-                    "previous_sim_serial": device.sim_serial,
-                    "new_sim_operator": incoming_operator,
-                    "new_sim_serial": incoming_serial
-                }
-            )
-            if device.retailer:
-                try:
-                    from accounts.views import send_system_notification
-                    send_system_notification(
-                        recipient=device.retailer,
-                        title="⚠️ SIM Change Detected",
-                        message=f"Device {device.device_name or device.imei} has changed SIM to {incoming_operator or 'New SIM'}.",
-                        notification_type='SYSTEM',
-                        reference_id=device.id
-                    )
-                except Exception:
-                    pass
+        # Check for SIM swap / removal / dual-SIM changes via shared anti-fraud monitor
+        from .services.sim_monitor import process_sim_telemetry
+        sim_telemetry_payload = dict(serializer.validated_data)
+        for extra_k in ('sim_removed', 'sim_state', 'sim_2_removed', 'sim_state_2', 'mdm_carrier_verified'):
+            if extra_k in raw_data:
+                sim_telemetry_payload[extra_k] = raw_data.get(extra_k)
+        process_sim_telemetry(device, sim_telemetry_payload, ip_address=get_client_ip(request))
 
         for sim_f in ['sim_operator', 'sim_number', 'sim_serial', 'sim_operator_2', 'sim_number_2']:
             if sim_f in serializer.validated_data and serializer.validated_data[sim_f]:
@@ -2755,13 +2866,8 @@ class DeviceHeartbeatView(APIView):
         reported_brand = serializer.validated_data.get('brand')
         reported_name = serializer.validated_data.get('device_name')
         if reported_model:
-            is_generic = (
-                not device.model or
-                str(device.model).startswith('Model TAC-') or
-                str(device.model).startswith('Model 35') or
-                device.model in ('Unknown', 'Android Device')
-            )
-            if is_generic:
+            from .imei_lookup import is_placeholder_device_name
+            if is_placeholder_device_name(brand=device.brand, model=device.model, device_name=device.device_name):
                 device.model = str(reported_model).strip()
                 if reported_brand:
                     device.brand = str(reported_brand).strip()
@@ -2777,6 +2883,9 @@ class DeviceHeartbeatView(APIView):
         ]
         # Mark fetched commands as executed
         pending_commands.update(status=CommandStatus.EXECUTED, executed_at=timezone.now())
+
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="HEARTBEAT")
 
         if not device.offline_unlock_code:
             from .models import generate_offline_code
@@ -2808,9 +2917,50 @@ class DeviceHeartbeatView(APIView):
         if not r_phone:
             r_phone = ps.support_phone or ""
 
+        # Conditional EMI Schedule payload (Item 7: Strictly hidden when no EMI contract exists)
+        contract = device.emi_contract
+        emi_schedule_payload = None
+        if contract:
+            from emi.models import InstallmentStatus
+            insts = list(contract.installments.all().order_by('installment_number'))
+            paid_cnt = sum(1 for i in insts if i.status == InstallmentStatus.PAID)
+            pending_cnt = sum(1 for i in insts if i.status != InstallmentStatus.PAID)
+            upcoming = [i for i in insts if i.status != InstallmentStatus.PAID]
+            next_due = upcoming[0].due_date.isoformat() if upcoming and upcoming[0].due_date else None
+            emi_schedule_payload = {
+                "contract_id": contract.id,
+                "status": contract.status,
+                "total_loan_amount": str(contract.total_amount),
+                "emi_amount": str(contract.monthly_emi_amount),
+                "total_emis": len(insts) or contract.tenure_months,
+                "paid_emis": paid_cnt,
+                "pending_emis": pending_cnt,
+                "next_emi_due_date": next_due,
+                "payment_history": [
+                    {
+                        "installment_number": i.installment_number,
+                        "due_date": i.due_date.isoformat() if i.due_date else None,
+                        "amount": str(i.amount),
+                        "paid_amount": str(i.paid_amount),
+                        "status": i.status,
+                    }
+                    for i in insts
+                ],
+            }
+
+        is_locked = (device.status == DeviceLockStatus.LOCKED)
         return Response({
             "imei": device.imei,
             "status": device.status,
+            "lock_status": "LOCKED" if is_locked else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status),
+            "is_locked": is_locked,
+            "lock_button_on": is_locked,
+            "is_online": device.is_online,
+            "connectivity_status": device.connectivity_status,
+            "indicator_color": device.indicator_color,
+            "last_seen_at": device.last_online_at,
+            "emi_schedule_exists": bool(contract),
+            "emi_schedule": emi_schedule_payload,
             "lock_message": device.lock_message,
             "retailer_name": r_name,
             "retailer_phone": r_phone,
@@ -3156,13 +3306,16 @@ class InstallationVideoViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='enrollment-options')
     def enrollment_options(self, request):
         """
-        Return the three Installation Video enrollment options in fixed display order:
-        New Device Enrollment, Running Device Enrollment, WiFi Activation Enrollment.
+        Return Installation Video options including New Device, Running Device,
+        WiFi Activation, Google DLC Locker, Android DPC, and iPhone.
         """
         options_spec = [
             (VideoCategory.NEW_DEVICE, VideoCategory.NEW_DEVICE.label),
             (VideoCategory.RUNNING_DEVICE, VideoCategory.RUNNING_DEVICE.label),
             (VideoCategory.WIFI_ACTIVATION, VideoCategory.WIFI_ACTIVATION.label),
+            (VideoCategory.DLC_LOCKER, 'Google DLC Locker'),
+            (VideoCategory.ANDROID_DPC, VideoCategory.ANDROID_DPC.label),
+            (VideoCategory.IPHONE, VideoCategory.IPHONE.label),
         ]
         qs = self.get_queryset().filter(
             is_active=True,
@@ -3377,37 +3530,31 @@ class VerifyOfflineCodeView(APIView):
                 "error": "A phone reset was detected on this device. Admin approval is required before this offline unlock code can be reused."
             }, status=status.HTTP_403_FORBIDDEN)
 
-        should_unlock = request.data.get('unlock_device') or request.data.get('auto_unlock')
-        if isinstance(should_unlock, str):
-            should_unlock = should_unlock.lower() in ('true', '1', 'yes')
+        raw_unlock_flag = request.data.get('unlock_device')
+        if raw_unlock_flag is None:
+            raw_unlock_flag = request.data.get('auto_unlock')
 
+        if raw_unlock_flag is None:
+            # Default to auto-unlocking when verified directly from customer device
+            should_unlock = True
+        elif isinstance(raw_unlock_flag, str):
+            should_unlock = raw_unlock_flag.lower() in ('true', '1', 'yes')
+        else:
+            should_unlock = bool(raw_unlock_flag)
+
+        unlocked_now = False
         if should_unlock and device.status == DeviceLockStatus.LOCKED:
-            device.status = DeviceLockStatus.ACTIVE
-            update_fields = ['status']
-            if getattr(device, 'phone_reset_detected', False):
-                device.phone_reset_detected = False
-                device.phone_reset_approved = False
-                update_fields.extend(['phone_reset_detected', 'phone_reset_approved'])
-            device.save(update_fields=update_fields)
-            DeviceCommand.objects.create(
+            from .services.sync_helpers import dispatch_unlock_to_device
+            dispatch_unlock_to_device(
                 device=device,
-                command_type=CommandType.UNLOCK,
-                parameters={}
-            )
-            if device.emi_contract:
-                device.emi_contract.status = EMIContractStatus.ACTIVE
-                device.emi_contract.save(update_fields=['status'])
-
-            AuditLog.objects.create(
-                user=getattr(request, 'user', None) if getattr(request, 'user', None) and request.user.is_authenticated else (device.retailer or device.customer),
-                action="OFFLINE_CODE_UNLOCKED",
+                method='Unlock Code',
+                actor=getattr(request, 'user', None),
+                reason=f"Customer unlocked using {'Master Code' if is_master_match else 'Unlock Code'}",
                 ip_address=get_client_ip(request),
-                details={
-                    "device_id": device.id,
-                    "imei": device.imei,
-                    "unlocked_via": "MASTER_CODE" if is_master_match else "OFFLINE_PIN"
-                }
+                instant_executed=True,
             )
+            device.refresh_from_db()
+            unlocked_now = True
 
         return Response({
             "success": True,
@@ -3415,8 +3562,14 @@ class VerifyOfflineCodeView(APIView):
             "device_id": device.id,
             "imei": device.imei,
             "device_status": device.status,
+            "lock_status": "LOCKED" if device.status == DeviceLockStatus.LOCKED else ("UNLOCKED" if device.status == DeviceLockStatus.ACTIVE else device.status),
+            "is_locked": device.status == DeviceLockStatus.LOCKED,
+            "lock_button_on": device.status == DeviceLockStatus.LOCKED,
+            "unlock_status": "SUCCESS" if unlocked_now else device.last_unlock_status,
+            "unlock_method": "Unlock Code" if unlocked_now else device.last_unlock_method,
+            "unlocked_at": device.last_unlocked_at,
             "is_master_code": is_master_match,
-            "message": "Offline unlock code is valid." + (" Device has been unlocked." if should_unlock else "")
+            "message": "Offline unlock code is valid." + (" Device has been unlocked." if unlocked_now or should_unlock else "")
         })
 
 
@@ -3573,4 +3726,270 @@ class CodeReuseRequestViewSet(viewsets.ModelViewSet):
             "message": f"Code reuse request rejected for device {code_req.device.imei}.",
             "request": self.get_serializer(code_req).data
         }, status=status.HTTP_200_OK)
+
+
+class RetailerWallpaperView(APIView):
+    """
+    Retailer Wallpaper Control & Restore System (Item 15):
+    - GET    /api/retailer/wallpaper/ : View retailer's current & previous wallpaper
+    - POST   /api/retailer/wallpaper/ : Upload/set wallpaper & automatically apply to ALL eligible customer devices under retailer
+    - DELETE /api/retailer/wallpaper/ : Remove current wallpaper & automatically restore last assigned wallpaper
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _resolve_retailer(self, request):
+        user = request.user
+        retailer_id = request.data.get('retailer_id') or request.query_params.get('retailer_id')
+        if retailer_id and getattr(user, 'role', '') == 'SUPER_ADMIN':
+            from accounts.models import User
+            return User.objects.filter(id=retailer_id, role='RETAILER').first()
+        if getattr(user, 'role', '') in ('RETAILER', 'SUPER_ADMIN'):
+            return user
+        return None
+
+    def get(self, request):
+        retailer = self._resolve_retailer(request)
+        if not retailer:
+            return Response({"detail": "Only Retailers or Super Admin can manage retailer wallpaper."}, status=status.HTTP_403_FORBIDDEN)
+        devices_count = Device.objects.filter(retailer=retailer).exclude(lock_provider=LockProvider.ROCKETPAY).count()
+        return Response({
+            "retailer_id": retailer.id,
+            "wallpaper_url": retailer.default_wallpaper_url,
+            "previous_wallpaper_url": retailer.previous_wallpaper_url,
+            "wallpaper_history": retailer.wallpaper_history or [],
+            "eligible_devices_count": devices_count,
+        })
+
+    def post(self, request):
+        retailer = self._resolve_retailer(request)
+        if not retailer:
+            return Response({"detail": "Only Retailers or Super Admin can upload retailer wallpaper."}, status=status.HTTP_403_FORBIDDEN)
+
+        wallpaper_url = (request.data.get('wallpaper_url') or '').strip()
+        if 'wallpaper_file' in request.FILES:
+            retailer.default_wallpaper = request.FILES['wallpaper_file']
+            retailer.save(update_fields=['default_wallpaper'])
+            wallpaper_url = request.build_absolute_uri(retailer.default_wallpaper.url)
+
+        if not wallpaper_url:
+            return Response({"detail": "Please provide 'wallpaper_file' or 'wallpaper_url'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        current = (retailer.default_wallpaper_url or '').strip()
+        history = list(retailer.wallpaper_history or [])
+        if current and current != wallpaper_url:
+            retailer.previous_wallpaper_url = current
+            if not history or history[-1] != current:
+                history.append(current)
+        if not history or history[-1] != wallpaper_url:
+            history.append(wallpaper_url)
+
+        retailer.default_wallpaper_url = wallpaper_url
+        retailer.wallpaper_history = history[-20:]
+        retailer.save(update_fields=['default_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history'])
+
+        # Automatically apply to ALL eligible customer devices enrolled under this retailer
+        from .services.sync_helpers import apply_wallpaper_to_device
+        eligible_devices = Device.objects.filter(retailer=retailer).exclude(
+            status=DeviceLockStatus.UNENROLLED
+        ).exclude(lock_provider=LockProvider.ROCKETPAY)
+
+        applied_ids = []
+        for dev in eligible_devices:
+            ok, _ = apply_wallpaper_to_device(dev, wallpaper_url, lock_wallpaper=True, actor=request.user)
+            if ok:
+                applied_ids.append(dev.id)
+
+        AuditLog.objects.create(
+            user=request.user,
+            action="RETAILER_BULK_WALLPAPER_APPLIED",
+            ip_address=get_client_ip(request),
+            details={
+                "retailer_id": retailer.id,
+                "wallpaper_url": wallpaper_url,
+                "applied_device_count": len(applied_ids),
+                "applied_device_ids": applied_ids,
+            },
+        )
+        return Response({
+            "success": True,
+            "message": f"Retailer wallpaper applied to {len(applied_ids)} customer device(s).",
+            "wallpaper_url": retailer.default_wallpaper_url,
+            "previous_wallpaper_url": retailer.previous_wallpaper_url,
+            "applied_device_count": len(applied_ids),
+            "applied_device_ids": applied_ids,
+        })
+
+    def delete(self, request):
+        retailer = self._resolve_retailer(request)
+        if not retailer:
+            return Response({"detail": "Only Retailers or Super Admin can remove retailer wallpaper."}, status=status.HTTP_403_FORBIDDEN)
+
+        current = (retailer.default_wallpaper_url or '').strip()
+        history = [u for u in (retailer.wallpaper_history or []) if str(u or '').strip()]
+        while history and history[-1] == current:
+            history.pop()
+        restored_url = history[-1] if history else (retailer.previous_wallpaper_url or '')
+
+        if restored_url and restored_url != current:
+            retailer.default_wallpaper_url = restored_url
+            retailer.previous_wallpaper_url = current
+            retailer.wallpaper_history = history[-20:]
+            retailer.save(update_fields=['default_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history'])
+
+        from .services.sync_helpers import restore_last_wallpaper_on_device
+        devices = Device.objects.filter(retailer=retailer).exclude(
+            status=DeviceLockStatus.UNENROLLED
+        ).exclude(lock_provider=LockProvider.ROCKETPAY)
+        restored_count = 0
+        for dev in devices:
+            ok, _, _ = restore_last_wallpaper_on_device(dev, actor=request.user)
+            if ok:
+                restored_count += 1
+
+        return Response({
+            "success": True,
+            "message": f"Restored last assigned wallpaper across {restored_count} device(s).",
+            "wallpaper_url": retailer.default_wallpaper_url,
+            "restored_devices_count": restored_count,
+        })
+
+
+class DeviceCommandAckDirectView(APIView):
+    """
+    Direct Device Command Acknowledgement (Item 4):
+    POST /api/devices/command-ack/
+    Body: { "imei": "...", "command_id": 123, "status": "EXECUTED" | "FAILED", "error_message": "" }
+    Allows Customer Device APK to acknowledge command completion in real time.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        imei = str(request.data.get('imei') or '').strip()
+        cmd_id = request.data.get('command_id')
+        new_status = str(request.data.get('status', CommandStatus.EXECUTED)).strip().upper()
+
+        if new_status not in (CommandStatus.EXECUTED, CommandStatus.FAILED):
+            return Response({"detail": "Invalid status. Must be EXECUTED or FAILED."}, status=status.HTTP_400_BAD_REQUEST)
+
+        device = Device.objects.filter(imei=imei).first() if imei else None
+        if not device:
+            return Response({"detail": "Device not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if cmd_id:
+            cmd = device.commands.filter(id=cmd_id).first()
+        else:
+            cmd = device.commands.filter(status=CommandStatus.PENDING).first()
+        if not cmd:
+            return Response({"detail": "Command not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        now = timezone.now()
+        cmd.status = new_status
+        cmd.executed_at = now
+        cmd.error_message = str(request.data.get('error_message', '')).strip() or None
+        cmd.save(update_fields=['status', 'executed_at', 'error_message'])
+
+        device.last_online_at = now
+        update_dev = ['last_online_at']
+        if new_status == CommandStatus.EXECUTED:
+            if cmd.command_type == CommandType.LOCK:
+                device.status = DeviceLockStatus.LOCKED
+                update_dev.append('status')
+            elif cmd.command_type == CommandType.UNLOCK:
+                device.status = DeviceLockStatus.ACTIVE
+                device.last_unlocked_at = now
+                device.last_unlock_status = 'SUCCESS'
+                update_dev.extend(['status', 'last_unlocked_at', 'last_unlock_status'])
+        device.save(update_fields=update_dev)
+
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="COMMAND_ACK", extra={
+            "command_id": cmd.id,
+            "command_type": cmd.command_type,
+            "command_status": cmd.status,
+        })
+        return Response({
+            "success": True,
+            "imei": device.imei,
+            "command_id": cmd.id,
+            "status": cmd.status,
+            "executed_at": cmd.executed_at,
+            "device_status": device.status,
+        })
+
+
+class MarkStaleDevicesOfflineView(APIView):
+    """
+    Marks & reports stale devices that missed heartbeat for >= 3 minutes as OFFLINE (RED indicator).
+    POST /api/devices/sync-offline-status/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        cutoff = timezone.now() - timedelta(minutes=3)
+        stale_qs = Device.objects.filter(
+            is_activated=True
+        ).filter(
+            Q(last_online_at__isnull=True) | Q(last_online_at__lt=cutoff)
+        )
+        from .services.realtime_sync import publish_device_sync_event
+        count = 0
+        for dev in stale_qs[:200]:
+            publish_device_sync_event(dev, event_type="DEVICE_OFFLINE")
+            count += 1
+        return Response({
+            "success": True,
+            "threshold_minutes": 3,
+            "offline_devices_synced": count,
+        })
+
+
+class DeviceLiveStreamView(APIView):
+    """
+    Real-Time Server-Sent Events (SSE) Dashboard Stream (Items 1, 2, 4):
+    GET /api/devices/live-stream/
+    Streams live lock/unlock, online/offline, and command activity events to Admin,
+    Super Distributor, and Retailer dashboards without manual page reload.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        import json as _json
+        import queue as _queue
+        from django.http import StreamingHttpResponse
+        from accounts.models import is_company_user
+        from .services.realtime_sync import subscribe_live_events, unsubscribe_live_events
+
+        user = request.user
+        is_admin = is_company_user(user)
+        sub_ids = set(u.id for u in user.get_all_subordinates()) | {user.id} if not is_admin else set()
+
+        # Optional ?once=true snapshot test helper for automated tests/clients
+        if str(request.query_params.get('once', '')).lower() in ('true', '1'):
+            qs = Device.objects.all() if is_admin else Device.objects.filter(
+                Q(retailer_id__in=sub_ids) | Q(customer_id=user.id)
+            )
+            from .services.realtime_sync import build_device_sync_snapshot
+            snapshots = [build_device_sync_snapshot(d) for d in qs[:50]]
+            return Response({"count": len(snapshots), "devices": snapshots})
+
+        q = subscribe_live_events()
+
+        def event_stream():
+            try:
+                yield "event: connected\ndata: {\"status\": \"listening\"}\n\n"
+                for _ in range(12):
+                    try:
+                        evt = q.get(timeout=2)
+                        if is_admin or evt.get('retailer_id') in sub_ids or evt.get('customer_id') == user.id:
+                            yield f"event: {evt.get('event_type', 'SYNC')}\ndata: {_json.dumps(evt)}\n\n"
+                    except _queue.Empty:
+                        yield ": keep-alive\n\n"
+            finally:
+                unsubscribe_live_events(q)
+
+        resp = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+        resp['Cache-Control'] = 'no-cache'
+        resp['X-Accel-Buffering'] = 'no'
+        return resp
+
 

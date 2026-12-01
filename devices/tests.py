@@ -1362,10 +1362,10 @@ class InstallationVideoEnrollmentOptionsTests(TestCase):
         resp = self.ret_client.get('/api/installation-videos/enrollment-options/')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         options = resp.data['options']
-        self.assertEqual(len(options), 3)
+        self.assertEqual(len(options), 6)
         self.assertEqual(
             [o['category'] for o in options],
-            ['NEW_DEVICE', 'RUNNING_DEVICE', 'WIFI_ACTIVATION']
+            ['NEW_DEVICE', 'RUNNING_DEVICE', 'WIFI_ACTIVATION', 'DLC_LOCKER', 'ANDROID_DPC', 'IPHONE']
         )
         self.assertEqual(options[0]['youtube_url'], 'https://www.youtube.com/watch?v=newdev123')
         self.assertEqual(options[1]['youtube_url'], 'https://www.youtube.com/watch?v=rundev456')

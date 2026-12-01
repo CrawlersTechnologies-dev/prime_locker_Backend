@@ -30,8 +30,16 @@ class DeviceSerializer(serializers.ModelSerializer):
     retailer_details = serializers.SerializerMethodField(read_only=True)
     distributor_details = serializers.SerializerMethodField(read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    lock_status = serializers.SerializerMethodField(read_only=True)
+    is_locked = serializers.SerializerMethodField(read_only=True)
+    lock_button_on = serializers.SerializerMethodField(read_only=True)
     emi_status = serializers.SerializerMethodField(read_only=True)
+    emi_schedule_exists = serializers.SerializerMethodField(read_only=True)
+    emi_schedule = serializers.SerializerMethodField(read_only=True)
     is_online = serializers.ReadOnlyField()
+    connectivity_status = serializers.ReadOnlyField()
+    indicator_color = serializers.ReadOnlyField()
+    last_seen_at = serializers.DateTimeField(source='last_online_at', read_only=True)
     activation_key_string = serializers.CharField(write_only=True, required=False, allow_blank=True)
     emi_contract_id = serializers.IntegerField(write_only=True, required=False)
     qr_service_app = serializers.SerializerMethodField(read_only=True)
@@ -64,12 +72,23 @@ class DeviceSerializer(serializers.ModelSerializer):
             'emi_contract',
             'emi_contract_id',
             'emi_status',
+            'emi_schedule_exists',
+            'emi_schedule',
             'loan_provider',
             'loan_provider_other',
             'loan_account_number',
             'status',
             'status_display',
+            'lock_status',
+            'is_locked',
+            'lock_button_on',
+            'last_unlocked_at',
+            'last_unlock_method',
+            'last_unlock_status',
             'is_online',
+            'connectivity_status',
+            'indicator_color',
+            'last_seen_at',
             'is_activated',
             'activated_at',
             'last_online_at',
@@ -87,6 +106,8 @@ class DeviceSerializer(serializers.ModelSerializer):
             'wallpaper_locked',
             'custom_wallpaper',
             'custom_wallpaper_url',
+            'previous_wallpaper_url',
+            'wallpaper_history',
             'lock_message',
             'offline_unlock_code',
             'offline_code_expires_at',
@@ -132,9 +153,13 @@ class DeviceSerializer(serializers.ModelSerializer):
             'updated_at'
         ]
         read_only_fields = [
-            'id', 'retailer', 'distributor_details', 'status_display', 'emi_status',
+            'id', 'retailer', 'distributor_details', 'status_display', 'lock_status',
+            'is_locked', 'lock_button_on', 'emi_status', 'emi_schedule_exists', 'emi_schedule',
             'activation_key', 'emi_contract', 'offline_unlock_code',
-            'last_online_at', 'ip_address', 'last_location_at',
+            'last_online_at', 'connectivity_status', 'indicator_color', 'last_seen_at',
+            'last_unlocked_at', 'last_unlock_method', 'last_unlock_status',
+            'previous_wallpaper_url', 'wallpaper_history',
+            'ip_address', 'last_location_at',
             'sim_changed', 'sim_change_detected_at', 'sim_history', 'sim_details',
             'created_at', 'updated_at'
         ]
@@ -228,6 +253,56 @@ class DeviceSerializer(serializers.ModelSerializer):
     def get_emi_status(self, obj):
         return obj.emi_contract.status if obj.emi_contract else None
 
+    def get_lock_status(self, obj):
+        if obj.status == DeviceLockStatus.LOCKED:
+            return 'LOCKED'
+        if obj.status == DeviceLockStatus.ACTIVE:
+            return 'UNLOCKED'
+        return obj.status
+
+    def get_is_locked(self, obj):
+        return obj.status == DeviceLockStatus.LOCKED
+
+    def get_lock_button_on(self, obj):
+        return obj.status == DeviceLockStatus.LOCKED
+
+    def get_emi_schedule_exists(self, obj):
+        return bool(obj.emi_contract_id)
+
+    def get_emi_schedule(self, obj):
+        contract = obj.emi_contract
+        if not contract:
+            return None
+        from emi.models import InstallmentStatus
+        insts = list(contract.installments.all().order_by('installment_number'))
+        paid_emis = sum(1 for i in insts if i.status == InstallmentStatus.PAID)
+        pending_emis = sum(1 for i in insts if i.status != InstallmentStatus.PAID)
+        upcoming = [i for i in insts if i.status != InstallmentStatus.PAID]
+        next_due = upcoming[0].due_date.isoformat() if upcoming and upcoming[0].due_date else None
+        return {
+            "contract_id": contract.id,
+            "status": contract.status,
+            "total_loan_amount": str(contract.total_amount),
+            "financed_amount": str(contract.financed_amount),
+            "emi_amount": str(contract.monthly_emi_amount),
+            "total_emis": len(insts) or contract.tenure_months,
+            "paid_emis": paid_emis,
+            "pending_emis": pending_emis,
+            "next_emi_due_date": next_due,
+            "payment_history": [
+                {
+                    "installment_number": i.installment_number,
+                    "due_date": i.due_date.isoformat() if i.due_date else None,
+                    "amount": str(i.amount),
+                    "paid_amount": str(i.paid_amount),
+                    "status": i.status,
+                    "payment_mode": i.payment_mode,
+                    "collection_date": i.collection_date.isoformat() if i.collection_date else None,
+                }
+                for i in insts
+            ],
+        }
+
     def validate(self, attrs):
         # 1. Handle imei2 alias (maps imei2 -> secondary_imei)
         if 'imei2' in attrs:
@@ -286,7 +361,7 @@ class DeviceSerializer(serializers.ModelSerializer):
             if detected.get('is_valid'):
                 if not attrs.get('brand'):
                     attrs['brand'] = detected['brand']
-                if not attrs.get('model'):
+                if not attrs.get('model') and detected.get('model'):
                     attrs['model'] = detected['model']
                 if not attrs.get('device_category'):
                     attrs['device_category'] = detected['device_category']
@@ -296,7 +371,12 @@ class DeviceSerializer(serializers.ModelSerializer):
         if not attrs.get('device_name'):
             brand = attrs.get('brand', '')
             model = attrs.get('model', '')
-            attrs['device_name'] = f"{brand} {model}".strip() or "Device"
+            if brand or model:
+                attrs['device_name'] = f"{brand} {model}".strip()
+            elif imei:
+                attrs['device_name'] = f"Device ({imei[-4:]})"
+            else:
+                attrs['device_name'] = "Device"
 
         return attrs
 
