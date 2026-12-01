@@ -4311,6 +4311,486 @@
                     }
                 }
             ]
+        },
+        {
+            "name": "18. Customer Enrollment Agreement, Admin Edit & Finance Invoices (GST / Non-GST)",
+            "item": [
+                {
+                    "name": "Sign Customer Agreement (Consent + Digital Signature)",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/customers/{{customer_id}}/sign-agreement/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "customers",
+                                "{{customer_id}}",
+                                "sign-agreement",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"consent_accepted\": true,\n  \"customer_signature\": \"data:image/png;base64,...\"\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "View Customer Agreement Metadata",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/customers/{{customer_id}}/agreement/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "customers",
+                                "{{customer_id}}",
+                                "agreement",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Download Customer Agreement PDF",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/customers/{{customer_id}}/agreement-pdf/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "customers",
+                                "{{customer_id}}",
+                                "agreement-pdf",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Admin Edit Customer Details After Enrollment",
+                    "request": {
+                        "method": "PATCH",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/customers/{{customer_id}}/admin-edit/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "customers",
+                                "{{customer_id}}",
+                                "admin-edit",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"full_name\": \"Updated Name\",\n  \"mobile_number\": \"+919800000001\",\n  \"alternate_mobile_number\": \"+919800000002\"\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "List Devices Filtered by Enrollment Status",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/devices/?enrollment_status=ENROLLED",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "devices",
+                                ""
+                            ],
+                            "query": [
+                                {
+                                    "key": "enrollment_status",
+                                    "value": "ENROLLED"
+                                }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Create Invoice Draft (With GST)",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"recipient\": 2,\n  \"is_gst_applicable\": true,\n  \"items\": [\n    {\n      \"product_category\": \"DLC_KEYS\",\n      \"description\": \"Google DLC Locker Keys\",\n      \"quantity\": 10,\n      \"rate\": \"100.00\",\n      \"discount\": \"0.00\",\n      \"gst_rate\": \"18.00\"\n    }\n  ]\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "Create Invoice Confirmed (Without GST)",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"recipient\": 2,\n  \"is_gst_applicable\": false,\n  \"confirm\": true,\n  \"items\": [\n    {\n      \"product_category\": \"ANDROID_KEYS\",\n      \"description\": \"Android Locker Keys\",\n      \"quantity\": 5,\n      \"rate\": \"200.00\"\n    }\n  ]\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "Edit Draft Invoice",
+                    "request": {
+                        "method": "PATCH",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"notes\": \"Updated draft notes\"\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "Confirm Invoice & Auto-Generate PDF",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/confirm/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "confirm",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Download Invoice PDF",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/pdf/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "pdf",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Print Invoice HTML",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/print/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "print",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Record Invoice Payment",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/record-payment/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "record-payment",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"amount\": \"500.00\",\n  \"payment_mode\": \"UPI\",\n  \"transaction_ref\": \"UTR-001\"\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "Share Invoice on WhatsApp",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/share-whatsapp/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "share-whatsapp",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{}"
+                        }
+                    }
+                },
+                {
+                    "name": "Cancel Invoice & Issue Credit Note",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/{{invoice_id}}/cancel/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "{{invoice_id}}",
+                                "cancel",
+                                ""
+                            ]
+                        },
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n  \"reason\": \"Revised order quantity\"\n}"
+                        }
+                    }
+                },
+                {
+                    "name": "Finance Invoice Dashboard & Sales Reports",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "url": {
+                            "raw": "{{base_url}}/api/finance/invoices/dashboard/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "finance",
+                                "invoices",
+                                "dashboard",
+                                ""
+                            ]
+                        }
+                    }
+                }
+            ]
         }
     ]
 }
