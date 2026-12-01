@@ -727,3 +727,163 @@ class RetailerWalletSummarySerializer(serializers.ModelSerializer):
         return getattr(b, 'upi_id', '') if b else ''
 
 
+from .models import EMIDebitTransaction, CashfreeSettlement
+
+
+class EMIDebitTransactionSerializer(serializers.ModelSerializer):
+    """Serializer for Cashfree Auto-Debit & EMI payment transactions."""
+    customer_id = serializers.IntegerField(source='contract.customer_id', read_only=True)
+    customer_name = serializers.SerializerMethodField(read_only=True)
+    customer_mobile = serializers.CharField(source='contract.customer.mobile_number', read_only=True)
+    loan_account_number = serializers.CharField(source='contract.loan_account_number', read_only=True)
+    retailer_id = serializers.IntegerField(source='contract.retailer_id', read_only=True)
+    retailer_name = serializers.SerializerMethodField(read_only=True)
+    settlement_status = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = EMIDebitTransaction
+        fields = [
+            'id',
+            'contract',
+            'installment',
+            'installment_number',
+            'customer_id',
+            'customer_name',
+            'customer_mobile',
+            'loan_account_number',
+            'retailer_id',
+            'retailer_name',
+            'amount',
+            'due_date',
+            'cf_order_id',
+            'cf_payment_id',
+            'mandate_id',
+            'transaction_ref',
+            'bank_utr',
+            'status',
+            'failure_reason',
+            'settlement_status',
+            'initiated_at',
+            'confirmed_at',
+        ]
+
+    def get_customer_name(self, obj):
+        c = obj.contract.customer
+        return (c.get_full_name() or c.username) if c else ''
+
+    def get_retailer_name(self, obj):
+        r = obj.contract.retailer
+        return (r.business_name or r.get_full_name() or r.username) if r else ''
+
+    def get_settlement_status(self, obj):
+        settlement = obj.settlements.order_by('-settlement_date', '-id').first()
+        if settlement:
+            return settlement.status
+        return 'UNSETTLED'
+
+
+class CashfreeSettlementSerializer(serializers.ModelSerializer):
+    """Serializer for Cashfree Settlements & Reconciliation."""
+    reconciled_by_name = serializers.SerializerMethodField(read_only=True)
+    linked_debits_count = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = CashfreeSettlement
+        fields = [
+            'id',
+            'settlement_id',
+            'settlement_amount',
+            'settlement_date',
+            'settlement_time',
+            'settlement_utr',
+            'status',
+            'related_payment_ids',
+            'linked_debits_count',
+            'gross_collection',
+            'refund_amount',
+            'applicable_fees',
+            'gst_on_fees',
+            'net_settlement_amount',
+            'settlement_bank_masked',
+            'reconciliation_status',
+            'reconciled_by',
+            'reconciled_by_name',
+            'reconciled_at',
+            'notes',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_reconciled_by_name(self, obj):
+        if not obj.reconciled_by:
+            return None
+        return obj.reconciled_by.get_full_name() or obj.reconciled_by.username
+
+    def get_linked_debits_count(self, obj):
+        return obj.related_debits.count()
+
+
+class CustomerMandateDetailSerializer(serializers.ModelSerializer):
+    """Detailed view of Cashfree UPI Mandate for Admin / Retailer monitoring."""
+    customer_id = serializers.IntegerField(source='customer.id', read_only=True)
+    customer_name = serializers.SerializerMethodField(read_only=True)
+    customer_mobile = serializers.CharField(source='customer.mobile_number', read_only=True)
+    retailer_id = serializers.IntegerField(source='retailer.id', read_only=True)
+    retailer_name = serializers.SerializerMethodField(read_only=True)
+    distributor_name = serializers.SerializerMethodField(read_only=True)
+    paid_installments = serializers.SerializerMethodField(read_only=True)
+    pending_installments = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = CustomerEMIContract
+        fields = [
+            'id',
+            'loan_account_number',
+            'customer_id',
+            'customer_name',
+            'customer_mobile',
+            'retailer_id',
+            'retailer_name',
+            'distributor_name',
+            'device_name',
+            'device_imei',
+            'mandate_id',
+            'mandate_umrn',
+            'mandate_status',
+            'mandate_upi_id',
+            'max_mandate_amount',
+            'mandate_frequency',
+            'mandate_bank_details',
+            'mandate_created_at',
+            'mandate_approved_at',
+            'mandate_start_date',
+            'mandate_end_date',
+            'mandate_cancelled_at',
+            'mandate_cancellation_reason',
+            'monthly_emi_amount',
+            'tenure_months',
+            'paid_installments',
+            'pending_installments',
+            'status',
+        ]
+
+    def get_customer_name(self, obj):
+        c = obj.customer
+        return (c.get_full_name() or c.username) if c else ''
+
+    def get_retailer_name(self, obj):
+        r = obj.retailer
+        return (r.business_name or r.get_full_name() or r.username) if r else ''
+
+    def get_distributor_name(self, obj):
+        d = obj.retailer.parent if obj.retailer else None
+        return (d.business_name or d.get_full_name() or d.username) if d else ''
+
+    def get_paid_installments(self, obj):
+        return obj.installments.filter(status=InstallmentStatus.PAID).count()
+
+    def get_pending_installments(self, obj):
+        return obj.installments.exclude(status=InstallmentStatus.PAID).count()
+
+
+

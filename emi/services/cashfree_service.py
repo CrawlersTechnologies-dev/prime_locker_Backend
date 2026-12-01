@@ -86,11 +86,25 @@ class CashfreeService:
         # Simulation Mode fallback if credentials not configured
         if cls.is_simulation():
             sim_session = f"session_sim_{uuid.uuid4().hex}"
+            sim_cf_oid = f"cf_{uuid.uuid4().hex[:8]}"
             logger.info(f"[SIMULATION] Cashfree order created: {order_id} (Session: {sim_session})")
+            from emi.models import EMIDebitTransaction, EMIDebitTransactionStatus
+            EMIDebitTransaction.objects.create(
+                contract=contract,
+                installment=installment,
+                installment_number=installment.installment_number,
+                amount=amount_decimal,
+                due_date=installment.due_date,
+                cf_order_id=order_id,
+                mandate_id=contract.mandate_id,
+                transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                status=EMIDebitTransactionStatus.INITIATED,
+                raw_gateway_payload={"mode": "SIMULATION", "cf_order_id": sim_cf_oid},
+            )
             return {
                 "gateway": "CASHFREE",
                 "order_id": order_id,
-                "cf_order_id": f"cf_{uuid.uuid4().hex[:8]}",
+                "cf_order_id": sim_cf_oid,
                 "payment_session_id": sim_session,
                 "order_status": "ACTIVE",
                 "order_amount": order_amount_str,
@@ -133,6 +147,20 @@ class CashfreeService:
             resp = requests.post(url, json=payload, headers=headers, timeout=12)
             if resp.status_code in [200, 201]:
                 data = resp.json()
+                resolved_oid = data.get('order_id', order_id)
+                from emi.models import EMIDebitTransaction, EMIDebitTransactionStatus
+                EMIDebitTransaction.objects.create(
+                    contract=contract,
+                    installment=installment,
+                    installment_number=installment.installment_number,
+                    amount=amount_decimal,
+                    due_date=installment.due_date,
+                    cf_order_id=resolved_oid,
+                    mandate_id=contract.mandate_id,
+                    transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                    status=EMIDebitTransactionStatus.INITIATED,
+                    raw_gateway_payload=data,
+                )
                 return {
                     "gateway": "CASHFREE",
                     "order_id": data.get('order_id', order_id),
@@ -257,19 +285,45 @@ class CashfreeService:
         - Dispatches WhatsApp receipt & in-app notification
         """
         contract = installment.contract
-        from emi.models import InstallmentStatus, EMIContractStatus, PaymentMode
+        from emi.models import InstallmentStatus, EMIContractStatus, PaymentMode, EMIDebitTransaction, EMIDebitTransactionStatus
         from accounts.models import AuditLog
 
         with transaction.atomic():
+            now = timezone.now()
             installment.paid_amount = Decimal(str(amount))
             installment.status = InstallmentStatus.PAID
             installment.payment_mode = PaymentMode.ONLINE_GATEWAY
-            installment.collection_date = timezone.now()
+            installment.collection_date = now
             installment.transaction_ref = payment_id
             installment.notes = notes or f"Online Payment via Cashfree ({payment_id})"
             if user:
                 installment.collected_by = user
             installment.save()
+
+            debit_tx = EMIDebitTransaction.objects.filter(
+                installment=installment,
+                status__in=[EMIDebitTransactionStatus.INITIATED, EMIDebitTransactionStatus.PROCESSING, EMIDebitTransactionStatus.PENDING, EMIDebitTransactionStatus.SCHEDULED],
+            ).order_by('-initiated_at').first()
+            if debit_tx:
+                debit_tx.cf_payment_id = str(payment_id)
+                debit_tx.status = EMIDebitTransactionStatus.SUCCESS
+                debit_tx.confirmed_at = now
+                debit_tx.amount = Decimal(str(amount))
+                debit_tx.save(update_fields=['cf_payment_id', 'status', 'confirmed_at', 'amount'])
+            else:
+                EMIDebitTransaction.objects.create(
+                    contract=contract,
+                    installment=installment,
+                    installment_number=installment.installment_number,
+                    amount=Decimal(str(amount)),
+                    due_date=installment.due_date,
+                    cf_payment_id=str(payment_id),
+                    mandate_id=contract.mandate_id,
+                    transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                    status=EMIDebitTransactionStatus.SUCCESS,
+                    initiated_at=now,
+                    confirmed_at=now,
+                )
 
             # 98% / 2% Revenue Split (Scenario A: Online Payment)
             from emi.services.wallet_service import WalletService
@@ -324,8 +378,18 @@ class CashfreeService:
 
                 device = contract.target_lock_device or Device.objects.filter(emi_contract=contract).first() or Device.objects.filter(imei=contract.device_imei).first()
                 if device and device.status == DeviceLockStatus.LOCKED:
+                    from devices.services.sync_helpers import supersede_pending_lock_commands
                     device.status = DeviceLockStatus.ACTIVE
-                    device.save(update_fields=['status'])
+                    device.last_unlocked_at = timezone.now()
+                    device.last_unlock_method = "EMI Auto-Unlock"
+                    device.last_unlock_status = "SUCCESS"
+                    device.save(update_fields=[
+                        'status',
+                        'last_unlocked_at',
+                        'last_unlock_method',
+                        'last_unlock_status',
+                    ])
+                    supersede_pending_lock_commands(device, error_msg="Superseded by Cashfree EMI auto-unlock")
 
                     DeviceCommand.objects.create(
                         device=device,
@@ -343,6 +407,7 @@ class CashfreeService:
                     def _trigger_on_commit_cashfree_unlock():
                         from devices.models import Device, LockProvider
                         from devices.services.rocketpay_service import RocketPayService
+                        from devices.services.realtime_sync import publish_device_sync_event
                         from accounts.views import send_system_notification
                         from accounts.models import NotificationType, User
                         dev = Device.objects.filter(id=dev_id).first()
@@ -368,6 +433,12 @@ class CashfreeService:
                                 device_reg_num=dev.provider_device_id or dev.serial_number or dev.imei,
                                 action="UNLOCK"
                             )
+                        publish_device_sync_event(
+                            dev,
+                            event_type='DEVICE_UNLOCKED',
+                            actor=u,
+                            extra={'unlock_method': 'EMI Auto-Unlock', 'unlock_status': 'SUCCESS', 'payment_id': payment_id},
+                        )
                         r = User.objects.filter(id=ret_id).first()
                         c = User.objects.filter(id=cust_id).first()
                         if r:
@@ -414,6 +485,127 @@ class CashfreeService:
         if norm in ('FAILED', 'CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'BANK_APPROVAL_FAILED'):
             return 'FAILED'
         return 'PENDING'
+
+    @staticmethod
+    def normalize_customer_mandate_status(raw_status):
+        """Maps Cashfree subscription statuses into rich CustomerEMIContract mandate statuses."""
+        norm = str(raw_status or '').strip().upper()
+        if norm in ('ACTIVE', 'AUTHORIZED', 'AUTHENTICATED', 'SUCCESS', 'COMPLETED', 'VERIFIED'):
+            return 'ACTIVE'
+        if norm in ('PAUSED', 'ON_HOLD', 'HOLD'):
+            return 'PAUSED'
+        if norm in ('REVOKED', 'CANCELLED', 'CANCELED'):
+            return 'REVOKED'
+        if norm in ('EXPIRED',):
+            return 'EXPIRED'
+        if norm in ('FAILED', 'REJECTED', 'BANK_APPROVAL_FAILED'):
+            return 'FAILED'
+        if norm in ('CREATED', 'INITIALIZED', 'INITIATED'):
+            return 'CREATED'
+        return 'PENDING'
+
+    @classmethod
+    def mark_debit_failed(cls, contract, installment=None, order_id=None, payment_id=None, failure_reason="", raw_payload=None):
+        """Records a failed Cashfree debit attempt without marking the EMI installment paid."""
+        from emi.models import EMIDebitTransaction, EMIDebitTransactionStatus
+        from accounts.views import send_system_notification
+        from accounts.models import NotificationType
+
+        tx = None
+        if order_id:
+            tx = EMIDebitTransaction.objects.filter(cf_order_id=order_id).order_by('-initiated_at').first()
+        if not tx and installment:
+            tx = EMIDebitTransaction.objects.filter(
+                installment=installment,
+                status__in=[EMIDebitTransactionStatus.INITIATED, EMIDebitTransactionStatus.PROCESSING, EMIDebitTransactionStatus.PENDING],
+            ).order_by('-initiated_at').first()
+
+        if tx:
+            tx.status = EMIDebitTransactionStatus.FAILED
+            tx.cf_payment_id = str(payment_id or tx.cf_payment_id or '')
+            tx.failure_reason = failure_reason or 'EMI auto-debit failed at gateway.'
+            if raw_payload:
+                tx.raw_gateway_payload = raw_payload
+            tx.save()
+        elif contract:
+            tx = EMIDebitTransaction.objects.create(
+                contract=contract,
+                installment=installment,
+                installment_number=installment.installment_number if installment else 1,
+                amount=installment.amount if installment else contract.monthly_emi_amount,
+                due_date=installment.due_date if installment else None,
+                cf_order_id=order_id,
+                cf_payment_id=payment_id,
+                mandate_id=contract.mandate_id,
+                transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                status=EMIDebitTransactionStatus.FAILED,
+                failure_reason=failure_reason or 'EMI auto-debit failed at gateway.',
+                raw_gateway_payload=raw_payload or {},
+            )
+
+        if contract and contract.retailer:
+            try:
+                send_system_notification(
+                    recipient=contract.retailer,
+                    title="EMI Auto-Debit Failed",
+                    message=f"EMI #{tx.installment_number} debit for contract #{contract.id} failed: {tx.failure_reason}",
+                    notification_type=NotificationType.OVERDUE_ALERT,
+                    reference_id=contract.id,
+                )
+            except Exception:
+                pass
+        return tx
+
+    @classmethod
+    def record_settlement_event(
+        cls,
+        settlement_id,
+        settlement_amount,
+        settlement_date=None,
+        settlement_utr=None,
+        status='SETTLED',
+        gross_collection=None,
+        refund_amount=0,
+        applicable_fees=0,
+        gst_on_fees=0,
+        net_settlement_amount=None,
+        settlement_bank_masked='',
+        payment_ids=None,
+        notes='',
+    ):
+        """Creates or updates a CashfreeSettlement record separately from customer debits."""
+        from emi.models import CashfreeSettlement, EMIDebitTransaction
+
+        s_date = settlement_date or timezone.localdate()
+        gross = Decimal(str(gross_collection if gross_collection is not None else settlement_amount))
+        refund = Decimal(str(refund_amount or 0))
+        fees = Decimal(str(applicable_fees or 0))
+        gst = Decimal(str(gst_on_fees or 0))
+        net = Decimal(str(net_settlement_amount if net_settlement_amount is not None else settlement_amount))
+
+        settlement, _ = CashfreeSettlement.objects.update_or_create(
+            settlement_id=str(settlement_id),
+            defaults={
+                'settlement_amount': Decimal(str(settlement_amount)),
+                'settlement_date': s_date,
+                'settlement_time': timezone.localtime().time(),
+                'settlement_utr': settlement_utr or '',
+                'status': str(status or 'SETTLED').upper(),
+                'gross_collection': gross,
+                'refund_amount': refund,
+                'applicable_fees': fees,
+                'gst_on_fees': gst,
+                'net_settlement_amount': net,
+                'settlement_bank_masked': settlement_bank_masked or '',
+                'related_payment_ids': list(payment_ids or []),
+                'notes': notes or '',
+            },
+        )
+        if payment_ids:
+            matched_debits = EMIDebitTransaction.objects.filter(cf_payment_id__in=[str(p) for p in payment_ids])
+            if matched_debits.exists():
+                settlement.related_debits.set(matched_debits)
+        return settlement
 
     @classmethod
     def verify_bank_account(cls, account_number, ifsc_code, account_holder_name, mobile_number=None):

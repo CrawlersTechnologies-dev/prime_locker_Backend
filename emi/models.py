@@ -144,15 +144,30 @@ class CustomerEMIContract(models.Model):
         default='NOT_CREATED', 
         choices=[
             ('NOT_CREATED', 'Not Created'),
+            ('CREATED', 'Created'),
+            ('PENDING', 'Pending'),
             ('PENDING_AUTH', 'Pending Authorization'),
             ('ACTIVE', 'Active (Authorized)'),
+            ('PAUSED', 'Paused'),
             ('FAILED', 'Failed'),
-            ('CANCELLED', 'Cancelled')
+            ('REVOKED', 'Revoked'),
+            ('CANCELLED', 'Cancelled'),
+            ('EXPIRED', 'Expired'),
         ],
         help_text="Mandate authorization status"
     )
     mandate_umrn = models.CharField(max_length=100, blank=True, null=True, help_text="Unique Mandate Reference Number")
     mandate_auth_url = models.URLField(max_length=500, blank=True, null=True, help_text="Link for customer to authorize UPI AutoPay")
+    mandate_upi_id = models.CharField(max_length=120, blank=True, null=True)
+    mandate_bank_details = models.CharField(max_length=150, blank=True, null=True)
+    mandate_created_at = models.DateTimeField(null=True, blank=True)
+    mandate_approved_at = models.DateTimeField(null=True, blank=True)
+    mandate_start_date = models.DateField(null=True, blank=True)
+    mandate_end_date = models.DateField(null=True, blank=True)
+    max_mandate_amount = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    mandate_frequency = models.CharField(max_length=30, default='MONTHLY', blank=True)
+    mandate_cancelled_at = models.DateTimeField(null=True, blank=True)
+    mandate_cancellation_reason = models.TextField(blank=True, default='')
     
     status = models.CharField(max_length=20, choices=EMIContractStatus.choices, default=EMIContractStatus.ACTIVE, db_index=True)
     
@@ -394,3 +409,121 @@ class PayoutRequest(models.Model):
 
     def __str__(self):
         return f"Payout #{self.id} - {self.retailer.username}: ₹{self.amount} ({self.status})"
+
+
+# -------------------------------------------------------------
+# Cashfree Auto-Debit, Settlement & Webhook Tracking Models
+# -------------------------------------------------------------
+
+class EMIDebitTransactionStatus(models.TextChoices):
+    SCHEDULED = 'SCHEDULED', 'Scheduled'
+    INITIATED = 'INITIATED', 'Initiated'
+    PROCESSING = 'PROCESSING', 'Processing'
+    SUCCESS = 'SUCCESS', 'Success'
+    FAILED = 'FAILED', 'Failed'
+    PENDING = 'PENDING', 'Pending'
+    REFUNDED = 'REFUNDED', 'Refunded'
+
+
+class SettlementStatus(models.TextChoices):
+    PENDING = 'PENDING', 'Pending'
+    PROCESSED = 'PROCESSED', 'Processed'
+    SETTLED = 'SETTLED', 'Settled'
+    FAILED = 'FAILED', 'Failed'
+
+
+class EMIDebitTransaction(models.Model):
+    """
+    Tracks every Cashfree / AutoPay EMI debit attempt separately from confirmed EMI settlement.
+    """
+    contract = models.ForeignKey(CustomerEMIContract, on_delete=models.CASCADE, related_name='debit_transactions')
+    installment = models.ForeignKey(EMIInstallment, on_delete=models.SET_NULL, null=True, blank=True, related_name='debit_transactions')
+    installment_number = models.PositiveIntegerField(default=1)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    due_date = models.DateField(null=True, blank=True)
+    cf_order_id = models.CharField(max_length=120, blank=True, null=True, db_index=True)
+    cf_payment_id = models.CharField(max_length=120, blank=True, null=True, db_index=True)
+    mandate_id = models.CharField(max_length=150, blank=True, null=True)
+    transaction_ref = models.CharField(max_length=120, unique=True, db_index=True)
+    bank_utr = models.CharField(max_length=120, blank=True, null=True)
+    status = models.CharField(
+        max_length=20,
+        choices=EMIDebitTransactionStatus.choices,
+        default=EMIDebitTransactionStatus.INITIATED,
+        db_index=True,
+    )
+    failure_reason = models.TextField(blank=True, default='')
+    initiated_at = models.DateTimeField(default=timezone.now)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    raw_gateway_payload = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ['-initiated_at', '-id']
+
+    def __str__(self):
+        return f"Debit {self.transaction_ref} ({self.status}) - ₹{self.amount}"
+
+
+class CashfreeSettlement(models.Model):
+    """
+    Tracks Cashfree merchant settlements separately from customer EMI debit collections.
+    """
+    settlement_id = models.CharField(max_length=120, unique=True, db_index=True)
+    settlement_amount = models.DecimalField(max_digits=14, decimal_places=2)
+    settlement_date = models.DateField(db_index=True)
+    settlement_time = models.TimeField(null=True, blank=True)
+    settlement_utr = models.CharField(max_length=120, blank=True, null=True)
+    status = models.CharField(
+        max_length=20,
+        choices=SettlementStatus.choices,
+        default=SettlementStatus.PENDING,
+        db_index=True,
+    )
+    related_debits = models.ManyToManyField(EMIDebitTransaction, blank=True, related_name='settlements')
+    related_payment_ids = models.JSONField(default=list, blank=True)
+    gross_collection = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    refund_amount = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    applicable_fees = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    gst_on_fees = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    net_settlement_amount = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal('0.00'))
+    settlement_bank_masked = models.CharField(max_length=120, blank=True, default='')
+    reconciliation_status = models.CharField(
+        max_length=30,
+        default='PENDING',
+        choices=[
+            ('PENDING', 'Pending Reconciliation'),
+            ('RECONCILED', 'Reconciled'),
+            ('MISMATCH', 'Mismatch'),
+            ('MANUAL_RESOLVED', 'Manually Resolved'),
+        ],
+    )
+    reconciled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reconciled_settlements')
+    reconciled_at = models.DateTimeField(null=True, blank=True)
+    notes = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-settlement_date', '-id']
+
+    def __str__(self):
+        return f"Settlement {self.settlement_id} - ₹{self.net_settlement_amount} ({self.status})"
+
+
+class CashfreeWebhookEvent(models.Model):
+    """
+    Prevents duplicate processing of asynchronous Cashfree webhooks.
+    """
+    event_key = models.CharField(max_length=255, unique=True, db_index=True)
+    event_type = models.CharField(max_length=100, db_index=True)
+    payload = models.JSONField(default=dict, blank=True)
+    processed_successfully = models.BooleanField(default=True)
+    error_message = models.TextField(blank=True, default='')
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-received_at']
+
+    def __str__(self):
+        return f"{self.event_type} ({self.event_key})"
+
