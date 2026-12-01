@@ -97,10 +97,13 @@ class TransferKeysSerializer(serializers.Serializer):
         dev = attrs.get('device_type') or attrs.get('service') or attrs.get('service_code')
         if not dev:
             raise serializers.ValidationError({"device_type": "Please specify device_type or service to transfer."})
-        from keys.services import resolve_service_code
-        svc_code = resolve_service_code(service=dev)
+        from keys.services import resolve_strict_send_key_category, resolve_service_code
+        canonical, err = resolve_strict_send_key_category(dev)
+        if err:
+            raise serializers.ValidationError({"device_type": err})
+        svc_code = resolve_service_code(service=canonical)
         attrs['service_code'] = svc_code
-        attrs['device_type'] = dev.upper()
+        attrs['device_type'] = canonical
         return attrs
 
 class ActivateKeySerializer(serializers.Serializer):

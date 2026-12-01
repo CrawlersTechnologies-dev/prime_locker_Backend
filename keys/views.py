@@ -247,10 +247,14 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
 
         services = [
             get_service_balance_info(request.user, code)
-            for code in ('ANDROID_MDM', 'ANDROID_DLC', 'IOS_LOCKER', 'SMART_TV')
+            for code in ('ANDROID_MDM', 'ANDROID_DLC', 'IOS_LOCKER')
         ]
         breakdown = get_user_available_keys_breakdown(request.user) or {}
-        total_available = breakdown.get('total', sum(item['available_balance'] for item in services))
+        total_available = (
+            breakdown.get('mdm_keys', 0)
+            + breakdown.get('dlc_keys', 0)
+            + breakdown.get('ios_keys', 0)
+        )
         return Response({
             'services': services,
             'total_available': total_available,
@@ -266,7 +270,32 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
             'dpc_keys': breakdown.get('dpc_keys', 0),
             'ios_keys': breakdown.get('ios_keys', 0),
             'dlc_keys': breakdown.get('dlc_keys', 0),
-            'tv_keys': breakdown.get('tv_keys', 0),
+        })
+
+    @action(detail=False, methods=['get'], url_path='device-types')
+    def device_types(self, request):
+        """
+        Send Keys Dropdown Options (Items 5 & 6):
+        GET /api/keys/device-types/
+        Returns strictly: Android Keys, Google DLC Locker Keys, and iOS Keys (Smart TV removed).
+        """
+        from .services import SEND_KEY_DEVICE_TYPES, get_user_available_keys_breakdown
+        breakdown = get_user_available_keys_breakdown(request.user) or {}
+        options = []
+        for opt in SEND_KEY_DEVICE_TYPES:
+            code = opt['code']
+            bal = breakdown.get(code, 0)
+            options.append({**opt, 'available_balance': bal})
+        return Response({
+            'device_types': options,
+            'balances': {
+                'ANDROID': breakdown.get('ANDROID', 0),
+                'DLC': breakdown.get('DLC', 0),
+                'IOS': breakdown.get('IOS', 0),
+                'android_keys': breakdown.get('android_keys', 0),
+                'dlc_keys': breakdown.get('dlc_keys', 0),
+                'ios_keys': breakdown.get('ios_keys', 0),
+            },
         })
 
     @action(detail=False, methods=['get'])
@@ -503,8 +532,17 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
             )
 
             transferred_key_strings = [k.key_string for k in available_keys]
+            from .services import get_user_available_keys_breakdown, KEY_CATEGORY_LABELS
+            sender_breakdown = get_user_available_keys_breakdown(request.user) or {}
+            recipient_breakdown = get_user_available_keys_breakdown(target_user) or {}
+            transaction_id = f"TXN-KEY-{str(batch_id)[:8].upper()}"
+            category_label = KEY_CATEGORY_LABELS.get(device_type, device_type)
+
             return Response({
-                "message": f"Successfully allocated {quantity} {device_type} keys to {target_name} ({target_user.role}).",
+                "success": True,
+                "message": f"Successfully allocated {quantity} {category_label} to {target_name} ({target_user.role}).",
+                "transaction_id": transaction_id,
+                "key_category": category_label,
                 "recipient": {
                     "id": target_user.id,
                     "name": target_name,
@@ -514,6 +552,9 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
                 "device_type": device_type,
                 "quantity": quantity,
                 "batch_id": str(batch_id),
+                "transfer_status": "SUCCESS",
+                "sender_wallet": sender_breakdown,
+                "recipient_wallet": recipient_breakdown,
                 "transferred_keys": transferred_key_strings,
                 "first_key": transferred_key_strings[0] if transferred_key_strings else "",
                 "your_remaining_available_keys": remaining_count
@@ -845,24 +886,38 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
                     to_details = {"id": u.id, "name": name, "role": u.role, "business_name": u.business_name}
 
                 dev_type = t.key.device_type if t.key else ""
+                from .services import KEY_CATEGORY_LABELS
+                category_label = KEY_CATEGORY_LABELS.get(str(dev_type).upper(), dev_type)
+                sender_name = from_details['name'] if from_details else "System"
+                receiver_name = to_details['name'] if to_details else "Customer"
+                txn_id = f"TXN-KEY-{str(t.batch_id)[:8].upper()}" if t.batch_id else f"TXN-KEY-{t.id:06d}"
+
                 grouped[group_key] = {
                     "id": t.id,
+                    "transaction_id": txn_id,
                     "batch_id": str(t.batch_id) if t.batch_id else None,
                     "action": t.action,
+                    "transfer_status": "SUCCESS",
                     "device_type": dev_type,
+                    "key_category": category_label,
                     "quantity": 0,
+                    "number_of_keys": 0,
                     "first_key": t.key.key_string if t.key else "",
                     "key_string": "",
                     "keys": [],
                     "from_user": t.from_user_id,
+                    "sender_name": sender_name,
                     "from_user_details": from_details,
                     "to_user": t.to_user_id,
+                    "receiver_name": receiver_name,
                     "to_user_details": to_details,
                     "notes": t.notes,
                     "timestamp": t.timestamp.isoformat(),
+                    "transfer_date_time": t.timestamp.isoformat(),
                 }
 
             grouped[group_key]["quantity"] += 1
+            grouped[group_key]["number_of_keys"] += 1
             if t.key:
                 grouped[group_key]["keys"].append(t.key.key_string)
 
@@ -1002,14 +1057,15 @@ class KeyRequestViewSet(viewsets.ModelViewSet):
                 from rest_framework.exceptions import ValidationError
                 raise ValidationError({"detail": "You do not have a parent assigned to request keys from."})
         
-        from .services import resolve_service_code, SERVICE_META
+        from .services import resolve_service_code, resolve_strict_send_key_category, SERVICE_META
         device_type = serializer.validated_data.get('device_type', '').upper()
         os_type = serializer.validated_data.get('os_type')
-        if not os_type:
-            resolved_code = resolve_service_code(service=device_type)
-            os_type = SERVICE_META.get(resolved_code, {}).get('device_type', device_type)
-            if os_type == 'TV':
-                os_type = 'SMART_TV'
+        canonical_cat, err = resolve_strict_send_key_category(os_type or device_type)
+        if err:
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError({"device_type": err})
+        device_type = canonical_cat
+        os_type = canonical_cat
             
         instance = serializer.save(
             requester=self.request.user,

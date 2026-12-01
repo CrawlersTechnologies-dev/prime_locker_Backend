@@ -159,62 +159,85 @@ class KeyServiceBalanceTests(TestCase):
             self.assertEqual(bal_resp.data['available_balance'], 1)
             self.assertTrue(bal_resp.data['can_enroll'])
 
-    def test_allocate_mobile_family_and_service_aliases(self):
-        # Generate ANDROID, DLC, IOS, and TV keys
+    def test_send_keys_strict_categories_and_smart_tv_removed(self):
+        # Generate ANDROID, DLC, and IOS keys (and verify Smart TV is excluded from Send Keys)
         self.admin_client.post('/api/keys/generate/', {'prefix': 'AND', 'device_type': 'ANDROID', 'quantity': 5}, format='json')
         self.admin_client.post('/api/keys/generate/', {'prefix': 'DLC', 'device_type': 'DLC', 'quantity': 5}, format='json')
         self.admin_client.post('/api/keys/generate/', {'prefix': 'IOS', 'device_type': 'IOS', 'quantity': 5}, format='json')
-        self.admin_client.post('/api/keys/generate/', {'prefix': 'TV', 'device_type': 'TV', 'quantity': 5}, format='json')
 
-        # 1. Allocate using device_type='MOBILE' -> should transfer Android/iOS mobile keys
+        # 0. Device types dropdown must list only Android Keys, Google DLC Locker Keys, and iOS Keys (no Smart TV)
+        dt_resp = self.admin_client.get('/api/keys/device-types/')
+        self.assertEqual(dt_resp.status_code, status.HTTP_200_OK)
+        values = [d['code'] for d in dt_resp.data['device_types']]
+        self.assertEqual(values, ['ANDROID', 'DLC', 'IOS'])
+        self.assertNotIn('TV', values)
+        self.assertNotIn('SMART_TV', values)
+
+        # 1. Mixed 'MOBILE' and removed 'SMART_TV'/'TV' must be rejected strictly on allocate
         alloc_mobile = self.admin_client.post('/api/keys/allocate/', {
             'target_user_id': self.retailer.id,
             'device_type': 'MOBILE',
             'quantity': 2,
         }, format='json')
-        self.assertEqual(alloc_mobile.status_code, status.HTTP_200_OK)
-        self.assertGreater(alloc_mobile.data['your_remaining_available_keys'], 0)
+        self.assertEqual(alloc_mobile.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # 2. Allocate using alias 'ANDROID_MDM'
+        alloc_tv = self.admin_client.post('/api/keys/allocate/', {
+            'target_user_id': self.retailer.id,
+            'device_type': 'SMART_TV',
+            'quantity': 2,
+        }, format='json')
+        self.assertEqual(alloc_tv.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Allocate using alias 'ANDROID_MDM' -> strict ANDROID category
         alloc_and = self.admin_client.post('/api/keys/allocate/', {
             'target_user_id': self.retailer.id,
             'device_type': 'ANDROID_MDM',
-            'quantity': 1,
+            'quantity': 2,
         }, format='json')
         self.assertEqual(alloc_and.status_code, status.HTTP_200_OK)
+        self.assertEqual(alloc_and.data['key_category'], 'Android Keys')
+        self.assertIn('transaction_id', alloc_and.data)
+        self.assertEqual(alloc_and.data['recipient_wallet']['android_keys'], 2)
+        self.assertEqual(alloc_and.data['recipient_wallet']['dlc_keys'], 0)
 
-        # 3. Allocate using alias 'ANDROID_DLC'
+        # 3. Allocate using alias 'ANDROID_DLC' -> strict DLC category (does not mix with Android)
         alloc_dlc = self.admin_client.post('/api/keys/allocate/', {
             'target_user_id': self.retailer.id,
             'device_type': 'ANDROID_DLC',
-            'quantity': 2,
+            'quantity': 3,
         }, format='json')
         self.assertEqual(alloc_dlc.status_code, status.HTTP_200_OK)
+        self.assertEqual(alloc_dlc.data['key_category'], 'Google DLC Locker Keys')
+        self.assertEqual(alloc_dlc.data['recipient_wallet']['dlc_keys'], 3)
+        self.assertEqual(alloc_dlc.data['recipient_wallet']['android_keys'], 2)
 
-        # 4. Allocate using alias 'IOS_LOCKER'
+        # 4. Allocate using alias 'IOS_LOCKER' -> strict IOS category
         alloc_ios = self.admin_client.post('/api/keys/allocate/', {
             'target_user_id': self.retailer.id,
             'device_type': 'IOS_LOCKER',
             'quantity': 2,
         }, format='json')
         self.assertEqual(alloc_ios.status_code, status.HTTP_200_OK)
+        self.assertEqual(alloc_ios.data['key_category'], 'iOS Keys')
+        self.assertEqual(alloc_ios.data['recipient_wallet']['ios_keys'], 2)
 
-        # 5. Allocate using alias 'SMART_TV'
-        alloc_tv = self.admin_client.post('/api/keys/allocate/', {
-            'target_user_id': self.retailer.id,
-            'device_type': 'SMART_TV',
-            'quantity': 2,
-        }, format='json')
-        self.assertEqual(alloc_tv.status_code, status.HTTP_200_OK)
+        # 5. Transfer history exposes full category, sender, receiver, quantity, txn id, and status
+        txn_resp = self.admin_client.get('/api/keys/transactions/')
+        self.assertEqual(txn_resp.status_code, status.HTTP_200_OK)
+        rows = txn_resp.data['results'] if isinstance(txn_resp.data, dict) else txn_resp.data
+        self.assertGreaterEqual(len(rows), 3)
+        first_row = rows[0]
+        for field in ['key_category', 'sender_name', 'receiver_name', 'number_of_keys', 'transfer_date_time', 'transaction_id', 'transfer_status']:
+            self.assertIn(field, first_row)
 
-        # 6. Reclaim using device_type='MOBILE'
-        reclaim_mobile = self.admin_client.post('/api/keys/reclaim/', {
+        # 6. Reclaim using explicit device_type='ANDROID'
+        reclaim_android = self.admin_client.post('/api/keys/reclaim/', {
             'target_user_id': self.retailer.id,
-            'device_type': 'MOBILE',
+            'device_type': 'ANDROID',
             'quantity': 1,
         }, format='json')
-        self.assertEqual(reclaim_mobile.status_code, status.HTTP_200_OK)
-        self.assertGreater(reclaim_mobile.data['your_total_available_keys'], 0)
+        self.assertEqual(reclaim_android.status_code, status.HTTP_200_OK)
+        self.assertGreater(reclaim_android.data['your_total_available_keys'], 0)
 
 
 class KeyTransactionGroupedCountTests(TestCase):
@@ -390,14 +413,14 @@ class KeyBreakdownAndCustomerExclusionTests(TestCase):
     def test_keys_check_balance_and_dashboard_endpoints(self):
         self.client.force_authenticate(user=self.retailer)
         
-        # Check Balance endpoint
+        # Check Balance endpoint (excludes Smart TV per Send Keys update)
         bal_resp = self.client.get('/api/keys/check-balance/')
         self.assertEqual(bal_resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(bal_resp.data['total_available'], 7)
+        self.assertEqual(bal_resp.data['total_available'], 6)
         self.assertEqual(bal_resp.data['mdm_keys'], 2)
         self.assertEqual(bal_resp.data['ios_keys'], 1)
         self.assertEqual(bal_resp.data['dlc_keys'], 3)
-        self.assertEqual(bal_resp.data['tv_keys'], 1)
+        self.assertNotIn('tv_keys', bal_resp.data)
         self.assertEqual(bal_resp.data['available_keys']['total'], 7)
 
         # Dashboard endpoint

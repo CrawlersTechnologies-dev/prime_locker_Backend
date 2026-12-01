@@ -65,6 +65,55 @@ SERVICE_ALIASES = {
     'TV': 'SMART_TV',
 }
 
+ACTIVE_SEND_KEY_SERVICES = ('ANDROID_MDM', 'ANDROID_DLC', 'IOS_LOCKER')
+
+SEND_KEY_DEVICE_TYPES = [
+    {
+        'code': 'ANDROID',
+        'service_code': 'ANDROID_MDM',
+        'label': 'Android Keys',
+        'description': 'Android MDM / Enterprise 6-Tap Keys',
+    },
+    {
+        'code': 'DLC',
+        'service_code': 'ANDROID_DLC',
+        'label': 'Google DLC Locker Keys',
+        'description': 'Google DLC / OEM Locker Keys',
+    },
+    {
+        'code': 'IOS',
+        'service_code': 'IOS_LOCKER',
+        'label': 'iOS Keys',
+        'description': 'Apple iPhone MDM Keys',
+    },
+]
+
+KEY_CATEGORY_LABELS = {
+    'ANDROID': 'Android Keys',
+    'DLC': 'Google DLC Locker Keys',
+    'IOS': 'iOS Keys',
+}
+
+
+def resolve_strict_send_key_category(raw_value):
+    """
+    Validates that a Send Keys / Key Transfer category is strictly one of
+    ANDROID, DLC (Google DLC Locker), or IOS. Smart TV and mixed MOBILE/ALL are rejected.
+    Returns (canonical_category, error_message).
+    """
+    norm = str(raw_value or '').strip().upper().replace(' ', '_').replace('-', '_')
+    if norm in ('TV', 'SMART_TV', 'TV_LOCKER', 'SMART_TV_LOCKER'):
+        return None, "Smart TV Keys have been removed from Send Keys and Key Transfer. Allowed categories: Android Keys (ANDROID), Google DLC Locker Keys (DLC), iOS Keys (IOS)."
+    if norm in ('MOBILE', 'ALL'):
+        return None, "Key categories must remain strictly separate. Please select Android Keys (ANDROID), Google DLC Locker Keys (DLC), or iOS Keys (IOS)."
+    if norm in ('ANDROID', 'MOBILE_ANDROID', 'ANDROID_MDM', 'MDM', 'PARTNER_MDM', 'DPC', 'ANDROID_KEYS'):
+        return 'ANDROID', None
+    if norm in ('DLC', 'DLC_LOCKER', 'ANDROID_DLC', 'ANDROID_DLC_LOCKER', 'ROCKETPAY', 'GOOGLE_DLC_LOCKER', 'GOOGLE_DLC'):
+        return 'DLC', None
+    if norm in ('IOS', 'IPHONE', 'MOBILE_IOS', 'IOS_LOCKER', 'APPLE_MDM', 'IOS_AGENT', 'IOS_KEYS'):
+        return 'IOS', None
+    return None, f"Unsupported key category '{raw_value}'. Allowed categories: Android Keys (ANDROID), Google DLC Locker Keys (DLC), iOS Keys (IOS)."
+
 
 def resolve_service_code(service=None, mdm_type=None, lock_provider=None, os_type=None, device_category=None):
     """Maps incoming service, MDM type, lock provider, or OS hints to a canonical service code."""

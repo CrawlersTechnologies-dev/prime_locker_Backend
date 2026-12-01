@@ -41,6 +41,7 @@ class KeyAction(models.TextChoices):
     ALLOCATED = 'ALLOCATED', 'Allocated'
     RECLAIMED = 'RECLAIMED', 'Reclaimed'
     ACTIVATED = 'ACTIVATED', 'Activated'
+    REFUNDED = 'REFUNDED', 'Refunded'
 
 class KeyTransaction(models.Model):
     batch_id = models.UUIDField(null=True, blank=True, db_index=True)
