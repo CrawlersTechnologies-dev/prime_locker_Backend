@@ -319,11 +319,37 @@ class PrimeLockerProDeviceUpgradeTests(TestCase):
         self.assertIsNotNone(dlc_opt['video'])
 
     def test_15_retailer_wallpaper_bulk_apply_and_restore(self):
-        # Existing device starts with initial wallpaper
-        self.device.custom_wallpaper_url = 'https://cdn.example.com/initial_wp.jpg'
-        self.device.save(update_fields=['custom_wallpaper_url'])
+        # 0. Official Prime Locker Overdue EMI default wallpaper endpoint & public media serving
+        def_resp = self.anon_client.get('/api/devices/default-wallpaper/')
+        self.assertEqual(def_resp.status_code, status.HTTP_200_OK)
+        self.assertIn('/media/branding/prime_locker_overdue_wallpaper.jpg', def_resp.data['default_wallpaper_url'])
 
-        # Retailer uploads bulk wallpaper -> applies to eligible existing devices
+        img_resp = self.anon_client.get('/media/branding/prime_locker_overdue_wallpaper.jpg')
+        self.assertEqual(img_resp.status_code, status.HTTP_200_OK)
+
+        # 1. Enabling Wallpaper Control without custom image automatically applies Overdue EMI image
+        ctrl_on = self.ret_client.post(f'/api/devices/{self.device.id}/set-wallpaper/', {'lock_wallpaper': True}, format='json')
+        self.assertEqual(ctrl_on.status_code, status.HTTP_200_OK)
+        self.assertTrue(ctrl_on.data['wallpaper_locked'])
+        self.assertIn('prime_locker_overdue_wallpaper.jpg', ctrl_on.data['wallpaper_url'])
+
+        # 2. Removing controlled wallpaper clears override & restores customer's phone default wallpaper
+        rm_default = self.ret_client.post(f'/api/devices/{self.device.id}/remove-wallpaper/')
+        self.assertEqual(rm_default.status_code, status.HTTP_200_OK)
+        self.assertTrue(rm_default.data['restored_customer_default'])
+        self.assertIsNone(rm_default.data['wallpaper_url'])
+        self.assertFalse(rm_default.data['wallpaper_locked'])
+
+        last_cmd = DeviceCommand.objects.filter(device=self.device, command_type=CommandType.SET_WALLPAPER).order_by('-id').first()
+        self.assertEqual(last_cmd.parameters['action'], 'RESTORE_CUSTOMER_DEFAULT')
+        self.assertTrue(last_cmd.parameters['restore_customer_default'])
+
+        hb_restored = self.anon_client.post('/api/devices/heartbeat/', {'imei': self.device.imei}, format='json')
+        self.assertEqual(hb_restored.status_code, status.HTTP_200_OK)
+        self.assertTrue(hb_restored.data['policies']['restore_customer_default'])
+        self.assertFalse(hb_restored.data['policies']['wallpaper_locked'])
+
+        # 3. Retailer bulk wallpaper upload -> applies to eligible existing & new customer devices
         set_resp = self.ret_client.post('/api/retailer/wallpaper/', {
             'wallpaper_url': 'https://cdn.example.com/shop_brand_v1.jpg',
             'apply_to_existing': True,
@@ -332,9 +358,7 @@ class PrimeLockerProDeviceUpgradeTests(TestCase):
         self.assertEqual(set_resp.data['applied_device_count'], 1)
         self.device.refresh_from_db()
         self.assertEqual(self.device.custom_wallpaper_url, 'https://cdn.example.com/shop_brand_v1.jpg')
-        self.assertEqual(self.device.previous_wallpaper_url, 'https://cdn.example.com/initial_wp.jpg')
 
-        # Newly enrolled customer automatically receives retailer's default wallpaper
         DeviceKey.objects.create(key_string='AND-WP-0001', device_type='ANDROID', status=KeyStatus.AVAILABLE, current_owner=self.retailer)
         with patch('devices.services.partner_mdm_service.PartnerMDMService.enroll_device', return_value={
             'success': True, 'provider_device_id': 'PM-MOCK-15', 'provider_status': 'PENDING', 'qr_code_url': '', 'qr_codes': {},
@@ -350,12 +374,11 @@ class PrimeLockerProDeviceUpgradeTests(TestCase):
         new_dev = Device.objects.get(id=enroll_resp.data['device']['id'])
         self.assertEqual(new_dev.custom_wallpaper_url, 'https://cdn.example.com/shop_brand_v1.jpg')
 
-        # Removing device wallpaper restores last non-blank wallpaper automatically
-        rm_resp = self.ret_client.post(f'/api/devices/{self.device.id}/remove-wallpaper/')
-        self.assertEqual(rm_resp.status_code, status.HTTP_200_OK)
-        self.assertTrue(rm_resp.data['restored_previous_wallpaper'])
-        self.assertEqual(rm_resp.data['wallpaper_url'], 'https://cdn.example.com/initial_wp.jpg')
-
-        # Retailer removes default wallpaper too
+        # 4. Retailer removes wallpaper -> restores customer default wallpaper across all devices
         del_ret_wp = self.ret_client.delete('/api/retailer/wallpaper/')
         self.assertEqual(del_ret_wp.status_code, status.HTTP_200_OK)
+        self.assertTrue(del_ret_wp.data['restored_customer_default'])
+        self.assertIsNone(del_ret_wp.data['wallpaper_url'])
+        new_dev.refresh_from_db()
+        self.assertIsNone(new_dev.custom_wallpaper_url)
+        self.assertFalse(new_dev.wallpaper_locked)

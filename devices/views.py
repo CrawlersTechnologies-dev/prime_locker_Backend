@@ -1051,6 +1051,14 @@ class DeviceViewSet(viewsets.ModelViewSet):
             device.save(update_fields=list(updated.keys()))
             self._create_command(device, CommandType.UPDATE_POLICY, updated)
 
+            if 'wallpaper_locked' in updated:
+                from .services.sync_helpers import apply_wallpaper_to_device, restore_last_wallpaper_on_device
+                if updated['wallpaper_locked']:
+                    apply_wallpaper_to_device(device, device.custom_wallpaper_url, lock_wallpaper=True, actor=request.user, request=request)
+                else:
+                    restore_last_wallpaper_on_device(device, actor=request.user)
+                device.refresh_from_db()
+
             AuditLog.objects.create(
                 user=request.user,
                 action="SET_DEVICE_CONTROLS",
@@ -1956,11 +1964,11 @@ class DeviceViewSet(viewsets.ModelViewSet):
             device.save(update_fields=['custom_wallpaper'])
             wallpaper_url = request.build_absolute_uri(device.custom_wallpaper.url)
 
+        from .services.sync_helpers import apply_wallpaper_to_device, get_default_controlled_wallpaper_url
         if not wallpaper_url:
-            return Response({"detail": "Please provide 'wallpaper_url' or 'wallpaper_file'."}, status=status.HTTP_400_BAD_REQUEST)
+            wallpaper_url = get_default_controlled_wallpaper_url(request)
 
-        from .services.sync_helpers import apply_wallpaper_to_device
-        apply_wallpaper_to_device(device, wallpaper_url, lock_wallpaper=lock_wallpaper, actor=request.user)
+        apply_wallpaper_to_device(device, wallpaper_url, lock_wallpaper=lock_wallpaper, actor=request.user, request=request)
 
         AuditLog.objects.create(
             user=request.user,
@@ -1969,7 +1977,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             details={"device_id": device.id, "wallpaper_url": device.custom_wallpaper_url}
         )
         return Response({
-            "message": "Custom lock wallpaper updated and queued for device.",
+            "message": "Controlled wallpaper updated and queued for device.",
             "wallpaper_url": device.custom_wallpaper_url,
             "previous_wallpaper_url": device.previous_wallpaper_url,
             "wallpaper_locked": device.wallpaper_locked
@@ -1978,9 +1986,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='remove-wallpaper')
     def remove_wallpaper(self, request, pk=None):
         """
-        Wallpaper Restore System (Item 15):
-        Removes current wallpaper and automatically restores the last assigned non-blank wallpaper
-        so the customer device never displays a blank wallpaper.
+        Wallpaper Restore System:
+        Removes controlled Prime Locker wallpaper and restores the customer's
+        default phone wallpaper (unless restore_previous=true is explicitly passed).
         POST /api/devices/{id}/remove-wallpaper/
         """
         device = self.get_object()
@@ -1989,20 +1997,25 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 {"error": "Wallpaper control is not supported on RocketPay OEM DLC devices."},
                 status=status.HTTP_400_BAD_REQUEST
             )
+        raw_prev = request.data.get('restore_previous', False)
+        restore_prev = raw_prev.lower() in ('true', '1', 'yes') if isinstance(raw_prev, str) else bool(raw_prev)
+
         from .services.sync_helpers import restore_last_wallpaper_on_device
-        restored, active_url, _ = restore_last_wallpaper_on_device(device, actor=request.user)
+        restored, active_url, _ = restore_last_wallpaper_on_device(device, actor=request.user, restore_previous=restore_prev)
         AuditLog.objects.create(
             user=request.user,
             action="RESTORE_DEVICE_WALLPAPER",
             ip_address=get_client_ip(request),
-            details={"device_id": device.id, "restored": restored, "active_wallpaper_url": active_url}
+            details={"device_id": device.id, "restored": restored, "active_wallpaper_url": active_url, "restore_customer_default": not active_url}
         )
         return Response({
             "success": True,
+            "restored_customer_default": (active_url is None),
             "restored_previous_wallpaper": restored,
             "wallpaper_url": active_url,
+            "wallpaper_locked": device.wallpaper_locked,
             "previous_wallpaper_url": device.previous_wallpaper_url,
-            "message": "Last assigned wallpaper restored automatically." if restored else "Retained active wallpaper to avoid blank screen."
+            "message": "Removed controlled wallpaper; customer's default phone wallpaper will be restored." if active_url is None else "Previous assigned wallpaper restored automatically.",
         })
 
     @action(detail=True, methods=['get'], url_path='contacts')
@@ -3020,6 +3033,7 @@ class DeviceHeartbeatView(APIView):
                 "facebook_disabled": device.facebook_disabled,
                 "wallpaper_locked": device.wallpaper_locked,
                 "custom_wallpaper_url": device.custom_wallpaper_url or (device.custom_wallpaper.url if device.custom_wallpaper else None),
+                "restore_customer_default": bool(not device.wallpaper_locked and not device.custom_wallpaper_url and not device.custom_wallpaper),
             },
             "commands": commands_data
         })
@@ -3769,10 +3783,12 @@ class RetailerWallpaperView(APIView):
         retailer = self._resolve_retailer(request)
         if not retailer:
             return Response({"detail": "Only Retailers or Super Admin can manage retailer wallpaper."}, status=status.HTTP_403_FORBIDDEN)
+        from .services.sync_helpers import get_default_controlled_wallpaper_url
         devices_count = Device.objects.filter(retailer=retailer).exclude(lock_provider=LockProvider.ROCKETPAY).count()
         return Response({
             "retailer_id": retailer.id,
             "wallpaper_url": retailer.default_wallpaper_url,
+            "default_overdue_wallpaper_url": get_default_controlled_wallpaper_url(request),
             "previous_wallpaper_url": retailer.previous_wallpaper_url,
             "wallpaper_history": retailer.wallpaper_history or [],
             "eligible_devices_count": devices_count,
@@ -3789,8 +3805,9 @@ class RetailerWallpaperView(APIView):
             retailer.save(update_fields=['default_wallpaper'])
             wallpaper_url = request.build_absolute_uri(retailer.default_wallpaper.url)
 
+        from .services.sync_helpers import apply_wallpaper_to_device, get_default_controlled_wallpaper_url
         if not wallpaper_url:
-            return Response({"detail": "Please provide 'wallpaper_file' or 'wallpaper_url'."}, status=status.HTTP_400_BAD_REQUEST)
+            wallpaper_url = get_default_controlled_wallpaper_url(request)
 
         current = (retailer.default_wallpaper_url or '').strip()
         history = list(retailer.wallpaper_history or [])
@@ -3806,14 +3823,13 @@ class RetailerWallpaperView(APIView):
         retailer.save(update_fields=['default_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history'])
 
         # Automatically apply to ALL eligible customer devices enrolled under this retailer
-        from .services.sync_helpers import apply_wallpaper_to_device
         eligible_devices = Device.objects.filter(retailer=retailer).exclude(
             status=DeviceLockStatus.UNENROLLED
         ).exclude(lock_provider=LockProvider.ROCKETPAY)
 
         applied_ids = []
         for dev in eligible_devices:
-            ok, _ = apply_wallpaper_to_device(dev, wallpaper_url, lock_wallpaper=True, actor=request.user)
+            ok, _ = apply_wallpaper_to_device(dev, wallpaper_url, lock_wallpaper=True, actor=request.user, request=request)
             if ok:
                 applied_ids.append(dev.id)
 
@@ -3844,15 +3860,15 @@ class RetailerWallpaperView(APIView):
 
         current = (retailer.default_wallpaper_url or '').strip()
         history = [u for u in (retailer.wallpaper_history or []) if str(u or '').strip()]
-        while history and history[-1] == current:
-            history.pop()
-        restored_url = history[-1] if history else (retailer.previous_wallpaper_url or '')
-
-        if restored_url and restored_url != current:
-            retailer.default_wallpaper_url = restored_url
+        if current and (not history or history[-1] != current):
+            history.append(current)
+        if current:
             retailer.previous_wallpaper_url = current
-            retailer.wallpaper_history = history[-20:]
-            retailer.save(update_fields=['default_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history'])
+
+        retailer.default_wallpaper = None
+        retailer.default_wallpaper_url = None
+        retailer.wallpaper_history = history[-20:]
+        retailer.save(update_fields=['default_wallpaper', 'default_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history'])
 
         from .services.sync_helpers import restore_last_wallpaper_on_device
         devices = Device.objects.filter(retailer=retailer).exclude(
@@ -3860,15 +3876,33 @@ class RetailerWallpaperView(APIView):
         ).exclude(lock_provider=LockProvider.ROCKETPAY)
         restored_count = 0
         for dev in devices:
-            ok, _, _ = restore_last_wallpaper_on_device(dev, actor=request.user)
+            ok, _, _ = restore_last_wallpaper_on_device(dev, actor=request.user, restore_previous=False)
             if ok:
                 restored_count += 1
 
         return Response({
             "success": True,
-            "message": f"Restored last assigned wallpaper across {restored_count} device(s).",
-            "wallpaper_url": retailer.default_wallpaper_url,
+            "message": f"Removed controlled wallpaper and restored customer default wallpaper across {restored_count} device(s).",
+            "restored_customer_default": True,
+            "wallpaper_url": None,
+            "previous_wallpaper_url": retailer.previous_wallpaper_url,
             "restored_devices_count": restored_count,
+        })
+
+
+class DefaultWallpaperView(APIView):
+    """
+    Returns the default Prime Locker Pro OVERDUE EMI controlled wallpaper asset URL.
+    GET /api/devices/default-wallpaper/
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from .services.sync_helpers import get_default_controlled_wallpaper_url
+        return Response({
+            "title": "PRIME LOCKER PRO - OVERDUE EMI",
+            "default_wallpaper_url": get_default_controlled_wallpaper_url(request),
+            "restore_behavior": "Removing controlled wallpaper clears Prime Locker override and restores customer's default phone wallpaper.",
         })
 
 

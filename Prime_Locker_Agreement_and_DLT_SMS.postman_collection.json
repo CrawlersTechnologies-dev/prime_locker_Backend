@@ -4309,6 +4309,58 @@
                             ]
                         }
                     }
+                },
+                {
+                    "name": "Get Default Overdue EMI Wallpaper",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{base_url}}/api/devices/default-wallpaper/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "devices",
+                                "default-wallpaper",
+                                ""
+                            ]
+                        }
+                    }
+                },
+                {
+                    "name": "Enable Device Wallpaper Control (Default Overdue Image)",
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            {
+                                "key": "Authorization",
+                                "value": "Bearer {{access_token}}"
+                            },
+                            {
+                                "key": "Content-Type",
+                                "value": "application/json"
+                            }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\"lock_wallpaper\": true}"
+                        },
+                        "url": {
+                            "raw": "{{base_url}}/api/devices/{{device_id}}/set-wallpaper/",
+                            "host": [
+                                "{{base_url}}"
+                            ],
+                            "path": [
+                                "api",
+                                "devices",
+                                "{{device_id}}",
+                                "set-wallpaper",
+                                ""
+                            ]
+                        }
+                    }
                 }
             ]
         },

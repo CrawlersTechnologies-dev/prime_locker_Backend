@@ -184,17 +184,26 @@ def dispatch_unlock_to_device(device, method='Unlock Code', actor=None, reason='
     return cmd, snapshot
 
 
-def apply_wallpaper_to_device(device, wallpaper_url, lock_wallpaper=True, actor=None):
+DEFAULT_CONTROLLED_WALLPAPER_PATH = '/media/branding/prime_locker_overdue_wallpaper.jpg'
+
+
+def get_default_controlled_wallpaper_url(request=None):
+    """Returns the official Prime Locker Pro OVERDUE EMI wallpaper URL."""
+    if request:
+        return request.build_absolute_uri(DEFAULT_CONTROLLED_WALLPAPER_PATH)
+    return DEFAULT_CONTROLLED_WALLPAPER_PATH
+
+
+def apply_wallpaper_to_device(device, wallpaper_url=None, lock_wallpaper=True, actor=None, request=None):
     """
-    Applies a wallpaper URL to a device while preserving history for instant restore.
+    Applies a wallpaper URL (defaulting to the Prime Locker Overdue EMI image)
+    to a device while preserving history for audit/restore.
     Returns (success, command_or_none).
     """
     if device.lock_provider == LockProvider.ROCKETPAY:
         return False, None
 
-    clean_url = str(wallpaper_url or '').strip()
-    if not clean_url:
-        return False, None
+    clean_url = str(wallpaper_url or '').strip() or get_default_controlled_wallpaper_url(request)
 
     current_url = (device.custom_wallpaper_url or '').strip()
     history = list(device.wallpaper_history or [])
@@ -212,74 +221,103 @@ def apply_wallpaper_to_device(device, wallpaper_url, lock_wallpaper=True, actor=
     device.wallpaper_history = history[-20:]
     device.save(update_fields=['custom_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_locked', 'wallpaper_history'])
 
+    cmd_params = {
+        "action": "SET_WALLPAPER",
+        "wallpaper_url": clean_url,
+        "wallpaper_locked": device.wallpaper_locked,
+        "restore_customer_default": False,
+    }
     cmd = DeviceCommand.objects.create(
         device=device,
         command_type=CommandType.SET_WALLPAPER,
         issued_by=actor if (actor and getattr(actor, 'is_authenticated', False)) else None,
-        parameters={
-            "wallpaper_url": clean_url,
-            "wallpaper_locked": device.wallpaper_locked,
-        },
+        parameters=cmd_params,
     )
     if getattr(device, 'fcm_token', None):
         try:
             from devices.services.fcm_service import FCMService
-            FCMService.send_command(device, CommandType.SET_WALLPAPER, {
-                "wallpaper_url": clean_url,
-                "wallpaper_locked": device.wallpaper_locked,
-            })
+            FCMService.send_command(device, CommandType.SET_WALLPAPER, cmd_params)
         except Exception:
             pass
 
-    publish_device_sync_event(device, event_type="WALLPAPER_UPDATED", extra={"wallpaper_url": clean_url})
+    publish_device_sync_event(device, event_type="WALLPAPER_UPDATED", extra={"wallpaper_url": clean_url, "wallpaper_locked": device.wallpaper_locked})
     return True, cmd
 
 
-def restore_last_wallpaper_on_device(device, actor=None):
+def restore_last_wallpaper_on_device(device, actor=None, restore_previous=False):
     """
-    Removes the currently active wallpaper and restores the last assigned non-blank
-    wallpaper from history (or retailer default) so the screen never becomes blank.
+    Removes controlled wallpaper from the device and restores the customer's
+    original/default phone wallpaper (unlocking wallpaper control and dispatching
+    RESTORE_CUSTOMER_DEFAULT), or restores an explicit prior URL if requested.
     """
+    if device.lock_provider == LockProvider.ROCKETPAY:
+        return False, None, None
+
     current_url = (device.custom_wallpaper_url or '').strip()
     history = [u for u in (device.wallpaper_history or []) if str(u or '').strip()]
 
-    # Remove trailing entries matching current_url
-    while history and history[-1] == current_url:
-        history.pop()
-
-    restored_url = history[-1] if history else (device.previous_wallpaper_url or '')
-    if restored_url == current_url:
-        restored_url = ''
-    if not restored_url and device.retailer and getattr(device.retailer, 'default_wallpaper_url', None):
-        candidate = str(device.retailer.default_wallpaper_url).strip()
-        if candidate != current_url:
-            restored_url = candidate
-        elif getattr(device.retailer, 'previous_wallpaper_url', None):
-            restored_url = str(device.retailer.previous_wallpaper_url).strip()
-
-    if restored_url:
-        device.custom_wallpaper_url = restored_url
-        device.previous_wallpaper_url = current_url or device.previous_wallpaper_url
-        if not history or history[-1] != restored_url:
+    if restore_previous:
+        while history and history[-1] == current_url:
+            history.pop()
+        restored_url = history[-1] if history else (device.previous_wallpaper_url or '')
+        if restored_url and restored_url != current_url:
+            device.custom_wallpaper_url = restored_url
+            device.previous_wallpaper_url = current_url or device.previous_wallpaper_url
             history.append(restored_url)
-        device.wallpaper_history = history[-20:]
-        device.wallpaper_locked = True
-        device.save(update_fields=['custom_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history', 'wallpaper_locked'])
+            device.wallpaper_history = history[-20:]
+            device.wallpaper_locked = True
+            device.save(update_fields=['custom_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history', 'wallpaper_locked'])
 
-        cmd = DeviceCommand.objects.create(
-            device=device,
-            command_type=CommandType.SET_WALLPAPER,
-            issued_by=actor if (actor and getattr(actor, 'is_authenticated', False)) else None,
-            parameters={"wallpaper_url": restored_url, "restored": True},
-        )
-        if getattr(device, 'fcm_token', None):
-            try:
-                from devices.services.fcm_service import FCMService
-                FCMService.send_command(device, CommandType.SET_WALLPAPER, {"wallpaper_url": restored_url, "restored": True})
-            except Exception:
-                pass
-        publish_device_sync_event(device, event_type="WALLPAPER_RESTORED", extra={"wallpaper_url": restored_url})
-        return True, restored_url, cmd
+            cmd_params = {"action": "SET_WALLPAPER", "wallpaper_url": restored_url, "restored": True}
+            cmd = DeviceCommand.objects.create(
+                device=device,
+                command_type=CommandType.SET_WALLPAPER,
+                issued_by=actor if (actor and getattr(actor, 'is_authenticated', False)) else None,
+                parameters=cmd_params,
+            )
+            if getattr(device, 'fcm_token', None):
+                try:
+                    from devices.services.fcm_service import FCMService
+                    FCMService.send_command(device, CommandType.SET_WALLPAPER, cmd_params)
+                except Exception:
+                    pass
+            publish_device_sync_event(device, event_type="WALLPAPER_RESTORED", extra={"wallpaper_url": restored_url})
+            return True, restored_url, cmd
 
-    # Fallback: if there is truly only 1 wallpaper ever assigned and no prior one exists, retain it rather than blanking
-    return False, current_url, None
+    if current_url:
+        device.previous_wallpaper_url = current_url
+        if not history or history[-1] != current_url:
+            history.append(current_url)
+
+    device.custom_wallpaper = None
+    device.custom_wallpaper_url = None
+    device.wallpaper_locked = False
+    device.wallpaper_history = history[-20:]
+    device.save(update_fields=['custom_wallpaper', 'custom_wallpaper_url', 'previous_wallpaper_url', 'wallpaper_history', 'wallpaper_locked'])
+
+    cmd_params = {
+        "action": "RESTORE_CUSTOMER_DEFAULT",
+        "restore_customer_default": True,
+        "wallpaper_url": None,
+        "wallpaper_locked": False,
+        "restored": True,
+    }
+    cmd = DeviceCommand.objects.create(
+        device=device,
+        command_type=CommandType.SET_WALLPAPER,
+        issued_by=actor if (actor and getattr(actor, 'is_authenticated', False)) else None,
+        parameters=cmd_params,
+    )
+    if getattr(device, 'fcm_token', None):
+        try:
+            from devices.services.fcm_service import FCMService
+            FCMService.send_command(device, CommandType.SET_WALLPAPER, cmd_params)
+        except Exception:
+            pass
+
+    publish_device_sync_event(
+        device,
+        event_type="WALLPAPER_RESTORED",
+        extra={"wallpaper_url": None, "wallpaper_locked": False, "restore_customer_default": True},
+    )
+    return True, None, cmd

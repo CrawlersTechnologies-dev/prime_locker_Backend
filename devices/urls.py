@@ -14,6 +14,7 @@ from .views import (
     VerifyOfflineCodeView,
     CodeReuseRequestViewSet,
     RetailerWallpaperView,
+    DefaultWallpaperView,
     DeviceCommandAckDirectView,
     DeviceLiveStreamView,
     MarkStaleDevicesOfflineView,
@@ -30,6 +31,7 @@ router.register(r'installation-videos', InstallationVideoViewSet, basename='inst
 urlpatterns = [
     path('mdm/enrollment-qrs/', RetailerEnrollmentQRsView.as_view(), name='retailer-mdm-enrollment-qrs'),
     path('retailer/wallpaper/', RetailerWallpaperView.as_view(), name='retailer-wallpaper'),
+    path('devices/default-wallpaper/', DefaultWallpaperView.as_view(), name='device-default-wallpaper'),
     path('app-versions/download/<str:slug>/', PublicAppDownloadView.as_view(), name='public_app_download'),
     path('devices/ping/', DeviceHeartbeatView.as_view(), name='device-heartbeat'),
     path('devices/check-in/', DeviceHeartbeatView.as_view(), name='device-checkin-alias'),
