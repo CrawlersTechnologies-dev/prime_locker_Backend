@@ -507,3 +507,35 @@ class RetailerMandateHistory(models.Model):
 
     def __str__(self):
         return f"{self.retailer.username} - {self.event_type} ({self.status})"
+
+
+class CustomerAgreement(models.Model):
+    """
+    Stores the auto-generated Customer Enrollment Agreement PDF, unique Agreement ID,
+    customer consent timestamp/IP, and digital signature in Customer Documents.
+    """
+    agreement_number = models.CharField(max_length=40, unique=True, db_index=True)
+    customer = models.ForeignKey(User, on_delete=models.CASCADE, related_name='agreements')
+    retailer = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='retailer_agreements')
+    device = models.ForeignKey('devices.Device', on_delete=models.SET_NULL, null=True, blank=True, related_name='agreements')
+
+    consent_accepted = models.BooleanField(default=True)
+    consent_at = models.DateTimeField(null=True, blank=True)
+    consent_ip = models.GenericIPAddressField(null=True, blank=True)
+    digital_signature = models.FileField(upload_to='agreement_signatures/', null=True, blank=True)
+    agreement_pdf = models.FileField(upload_to='customer_agreements/', null=True, blank=True)
+
+    status = models.CharField(
+        max_length=20,
+        default='GENERATED',
+        choices=[('GENERATED', 'Generated'), ('SIGNED', 'Signed & Executed')],
+        db_index=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"{self.agreement_number} - {self.customer.username} ({self.status})"

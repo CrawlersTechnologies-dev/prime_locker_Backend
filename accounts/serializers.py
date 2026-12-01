@@ -95,6 +95,16 @@ class UserSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError("A user with this email is already registered.")
         return value
 
+    def validate_mobile_number(self, value):
+        if value:
+            value = value.strip()
+            qs = User.objects.filter(mobile_number=value)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError("A user with this mobile number is already registered.")
+        return value
+
     def create(self, validated_data):
         password = validated_data.pop('password')
         
@@ -197,6 +207,16 @@ class SuperDistributorSerializer(serializers.ModelSerializer):
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError("A user with this email is already registered.")
+        return value
+
+    def validate_mobile_number(self, value):
+        if value:
+            value = value.strip()
+            qs = User.objects.filter(mobile_number=value)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError("A user with this mobile number is already registered.")
         return value
 
     def create(self, validated_data):
@@ -555,8 +575,10 @@ class CustomerSerializer(serializers.ModelSerializer):
     def get_can_edit(self, obj):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
-        if user and getattr(user, 'role', None) == 'SUPER_ADMIN':
+        if user and getattr(user, 'role', None) in ('SUPER_ADMIN', 'STAFF_OPERATIONS', 'STAFF_SUPPORT'):
             return True
+        if user and getattr(user, 'role', None) == 'STAFF_VIEWER':
+            return False
         return not self.get_is_device_activated(obj)
 
     def get_device_summary(self, obj):
@@ -657,26 +679,58 @@ class CustomerSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         photo_url = request.build_absolute_uri(obj.customer_photo.url) if obj.customer_photo and request else (obj.customer_photo.url if obj.customer_photo else None)
         sig_url = request.build_absolute_uri(obj.customer_signature.url) if obj.customer_signature and request else (obj.customer_signature.url if obj.customer_signature else None)
-        
-        contract = self._get_contract(obj)
+
+        if hasattr(obj, '_prefetched_objects_cache') and 'agreements' in obj._prefetched_objects_cache:
+            agrs = sorted(obj.agreements.all(), key=lambda a: a.id, reverse=True)
+            cust_agr = agrs[0] if agrs else None
+        else:
+            cust_agr = obj.agreements.order_by('-created_at', '-id').first() if hasattr(obj, 'agreements') else None
+
         agr_url = None
         agr_pdf_url = None
-        if contract:
-            from django.urls import reverse
-            try:
-                agr_path = reverse('customeremicontract-agreement', kwargs={'pk': contract.pk})
-                agr_pdf_path = reverse('customeremicontract-agreement-pdf', kwargs={'pk': contract.pk})
-                agr_url = request.build_absolute_uri(agr_path) if request else agr_path
-                agr_pdf_url = request.build_absolute_uri(agr_pdf_path) if request else agr_pdf_path
-            except Exception:
-                agr_url = f"/api/emi/contracts/{contract.pk}/agreement/"
-                agr_pdf_url = f"/api/emi/contracts/{contract.pk}/agreement-pdf/"
+        agr_id = None
+        agr_number = None
+        agr_status = None
+        consent_accepted = bool(getattr(obj, 'signed_emi_agreement_flag', False))
+        consent_at = None
+
+        if cust_agr:
+            agr_id = cust_agr.id
+            agr_number = cust_agr.agreement_number
+            agr_status = cust_agr.status
+            consent_accepted = cust_agr.consent_accepted
+            consent_at = cust_agr.consent_at
+            path = f"/api/customers/{obj.id}/agreement/"
+            pdf_path = f"/api/customers/{obj.id}/agreement-pdf/"
+            agr_url = request.build_absolute_uri(path) if request else path
+            agr_pdf_url = request.build_absolute_uri(pdf_path) if request else pdf_path
+            if cust_agr.digital_signature and not sig_url:
+                sig_url = request.build_absolute_uri(cust_agr.digital_signature.url) if request else cust_agr.digital_signature.url
+        else:
+            contract = self._get_contract(obj)
+            if contract:
+                from django.urls import reverse
+                agr_id = contract.id
+                agr_number = f"PLP-AGR-{contract.id:05d}"
+                try:
+                    agr_path = reverse('customeremicontract-agreement', kwargs={'pk': contract.pk})
+                    agr_pdf_path = reverse('customeremicontract-agreement-pdf', kwargs={'pk': contract.pk})
+                    agr_url = request.build_absolute_uri(agr_path) if request else agr_path
+                    agr_pdf_url = request.build_absolute_uri(agr_pdf_path) if request else agr_pdf_path
+                except Exception:
+                    agr_url = f"/api/emi/contracts/{contract.pk}/agreement/"
+                    agr_pdf_url = f"/api/emi/contracts/{contract.pk}/agreement-pdf/"
 
         return {
             "customer_photo": photo_url,
             "customer_signature": sig_url,
+            "agreement_id": agr_id,
+            "agreement_number": agr_number,
+            "agreement_status": agr_status,
+            "consent_accepted": consent_accepted,
+            "consent_at": consent_at,
             "agreement_url": agr_url,
-            "agreement_pdf_url": agr_pdf_url
+            "agreement_pdf_url": agr_pdf_url,
         }
 
     def get_emi_status(self, obj):
@@ -742,6 +796,16 @@ class CustomerSerializer(serializers.ModelSerializer):
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError("A user with this email is already registered.")
+        return value
+
+    def validate_mobile_number(self, value):
+        if value:
+            value = value.strip()
+            qs = User.objects.filter(mobile_number=value)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError("A user with this mobile number is already registered.")
         return value
 
     def to_representation(self, instance):
@@ -1128,6 +1192,16 @@ class StaffUserSerializer(serializers.ModelSerializer):
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError("A user with this email is already registered.")
+        return value
+
+    def validate_mobile_number(self, value):
+        if value:
+            value = value.strip()
+            qs = User.objects.filter(mobile_number=value)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError("A user with this mobile number is already registered.")
         return value
 
     def create(self, validated_data):

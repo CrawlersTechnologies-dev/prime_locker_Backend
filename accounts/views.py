@@ -1314,9 +1314,10 @@ class CustomerViewSet(BaseRoleViewSet):
                     models.Q(registered_devices__status__in=[DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED])
                 ).distinct()
 
-        # Optimize N+1 queries by prefetching customer's devices and emi_contracts with installments
+        # Optimize N+1 queries by prefetching customer's devices, agreements, and emi_contracts
         return queryset.select_related('parent').prefetch_related(
             'registered_devices',
+            'agreements',
             'emi_contracts__installments'
         )
 
@@ -1483,29 +1484,183 @@ class CustomerViewSet(BaseRoleViewSet):
             "refund_transaction_id": refund_txn_id,
         }, status=status.HTTP_200_OK)
 
+    def _authorize_customer_edit(self, request, customer):
+        role = getattr(request.user, 'role', '')
+        if role in ('SUPER_ADMIN', 'STAFF_OPERATIONS', 'STAFF_SUPPORT'):
+            return None
+        if role == 'STAFF_VIEWER':
+            return Response(
+                {"detail": "Viewer staff accounts have read-only access."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        from devices.models import DeviceLockStatus
+        device = customer.registered_devices.first()
+        is_enrolled = bool(
+            device and (
+                getattr(device, 'is_activated', False)
+                or device.status in [DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED]
+            )
+        )
+        if role == 'RETAILER' and is_enrolled:
+            return Response(
+                {"detail": "Customer information cannot be modified once the device is activated."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if is_enrolled or role in ('DISTRIBUTOR', 'SUB_DISTRIBUTOR', 'SUPER_DISTRIBUTOR'):
+            return Response(
+                {"detail": "Only Super Admin / Authorized Admin staff can edit customer details after enrollment."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _audit_customer_update(self, request, customer, before_snapshot):
+        after_snapshot = {
+            "name": f"{customer.first_name or ''} {customer.last_name or ''}".strip(),
+            "mobile_number": customer.mobile_number,
+            "alternate_mobile_number": customer.alternate_mobile_number,
+            "customer_photo": customer.customer_photo.name if customer.customer_photo else None,
+        }
+        changed = {
+            k: {"old": before_snapshot.get(k), "new": after_snapshot.get(k)}
+            for k in after_snapshot
+            if before_snapshot.get(k) != after_snapshot.get(k)
+        }
+        if changed:
+            AuditLog.objects.create(
+                user=request.user,
+                action="ADMIN_EDITED_CUSTOMER_DETAILS",
+                ip_address=get_client_ip(request),
+                details={
+                    "customer_id": customer.id,
+                    "customer_code": customer.customer_code,
+                    "changed_fields": changed,
+                    "edited_by": request.user.username,
+                    "edited_by_role": request.user.role,
+                },
+            )
+
     def partial_update(self, request, *args, **kwargs):
         customer = self.get_object()
-        if request.user.role == 'RETAILER':
-            from devices.models import DeviceLockStatus
-            device = customer.registered_devices.first()
-            if device and (getattr(device, 'is_activated', False) or device.status in [DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED]):
-                return Response(
-                    {"detail": "Customer information cannot be modified once the device is activated."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-        return super().partial_update(request, *args, **kwargs)
+        denied = self._authorize_customer_edit(request, customer)
+        if denied:
+            return denied
+        before = {
+            "name": f"{customer.first_name or ''} {customer.last_name or ''}".strip(),
+            "mobile_number": customer.mobile_number,
+            "alternate_mobile_number": customer.alternate_mobile_number,
+            "customer_photo": customer.customer_photo.name if customer.customer_photo else None,
+        }
+        resp = super().partial_update(request, *args, **kwargs)
+        customer.refresh_from_db()
+        self._audit_customer_update(request, customer, before)
+        return resp
 
     def update(self, request, *args, **kwargs):
         customer = self.get_object()
-        if request.user.role == 'RETAILER':
-            from devices.models import DeviceLockStatus
-            device = customer.registered_devices.first()
-            if device and (getattr(device, 'is_activated', False) or device.status in [DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED]):
-                return Response(
-                    {"detail": "Customer information cannot be modified once the device is activated."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-        return super().update(request, *args, **kwargs)
+        denied = self._authorize_customer_edit(request, customer)
+        if denied:
+            return denied
+        before = {
+            "name": f"{customer.first_name or ''} {customer.last_name or ''}".strip(),
+            "mobile_number": customer.mobile_number,
+            "alternate_mobile_number": customer.alternate_mobile_number,
+            "customer_photo": customer.customer_photo.name if customer.customer_photo else None,
+        }
+        resp = super().update(request, *args, **kwargs)
+        customer.refresh_from_db()
+        self._audit_customer_update(request, customer, before)
+        return resp
+
+    @action(detail=True, methods=['post', 'put', 'patch'], url_path='admin-edit')
+    def admin_edit(self, request, pk=None):
+        """
+        Admin Panel - Edit Customer Details After Enrollment:
+        PATCH/POST /api/customers/{id}/admin-edit/
+        Editable fields: Customer Name (name/full_name/first_name/last_name),
+        Mobile Number, Alternate Mobile Number, and Customer Photo (multipart or base64).
+        Restricted strictly to Super Admin / Authorized Admin staff.
+        """
+        if getattr(request.user, 'role', '') not in ('SUPER_ADMIN', 'STAFF_OPERATIONS', 'STAFF_SUPPORT'):
+            return Response(
+                {"detail": "Only Super Admin or Authorized Admin Staff can edit customer details."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        customer = self.get_object()
+        before = {
+            "name": f"{customer.first_name or ''} {customer.last_name or ''}".strip(),
+            "mobile_number": customer.mobile_number,
+            "alternate_mobile_number": customer.alternate_mobile_number,
+            "customer_photo": customer.customer_photo.name if customer.customer_photo else None,
+        }
+
+        payload = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+        allowed_fields = {}
+
+        raw_name = (payload.get('full_name') or payload.get('name') or '').strip()
+        if raw_name:
+            parts = raw_name.split(' ', 1)
+            allowed_fields['first_name'] = parts[0]
+            allowed_fields['last_name'] = parts[1] if len(parts) > 1 else ''
+        else:
+            if 'first_name' in payload:
+                allowed_fields['first_name'] = str(payload.get('first_name') or '').strip()
+            if 'last_name' in payload:
+                allowed_fields['last_name'] = str(payload.get('last_name') or '').strip()
+
+        if 'mobile_number' in payload and payload.get('mobile_number') is not None:
+            new_mob = str(payload.get('mobile_number')).strip()
+            if not new_mob:
+                return Response({"detail": "Customer mobile number cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
+            if User.objects.filter(mobile_number=new_mob).exclude(pk=customer.pk).exists():
+                return Response({"detail": "Another user with this mobile number already exists."}, status=status.HTTP_400_BAD_REQUEST)
+            allowed_fields['mobile_number'] = new_mob
+
+        if 'alternate_mobile_number' in payload:
+            allowed_fields['alternate_mobile_number'] = str(payload.get('alternate_mobile_number') or '').strip()
+
+        # Photo via multipart FILES or base64 string
+        new_photo = request.FILES.get('customer_photo') or request.FILES.get('photo')
+        if not new_photo and isinstance(payload.get('customer_photo') or payload.get('photo'), str):
+            raw_b64 = payload.get('customer_photo') or payload.get('photo')
+            if raw_b64.strip():
+                import base64
+                from django.core.files.base import ContentFile
+                try:
+                    format_ext = 'jpg'
+                    if ';base64,' in raw_b64:
+                        header, b64_data = raw_b64.split(';base64,', 1)
+                        if 'png' in header:
+                            format_ext = 'png'
+                        elif 'webp' in header:
+                            format_ext = 'webp'
+                    else:
+                        b64_data = raw_b64
+                    decoded = base64.b64decode(b64_data)
+                    new_photo = ContentFile(decoded, name=f"cust_{customer.id}_photo.{format_ext}")
+                except Exception:
+                    return Response({"detail": "Invalid base64 image data provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if new_photo:
+            old_photo = customer.customer_photo
+            if old_photo and getattr(old_photo, 'path', None) and os.path.isfile(old_photo.path):
+                try:
+                    os.remove(old_photo.path)
+                except Exception:
+                    pass
+            customer.customer_photo = new_photo
+
+        for attr, val in allowed_fields.items():
+            setattr(customer, attr, val)
+        customer.save()
+        self._audit_customer_update(request, customer, before)
+
+        serializer = self.get_serializer(customer)
+        return Response({
+            "success": True,
+            "message": "Customer details updated successfully.",
+            "customer": serializer.data,
+        }, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['get'], url_path='loan-providers')
     def loan_providers(self, request):
@@ -1718,11 +1873,26 @@ class CustomerViewSet(BaseRoleViewSet):
                 customer.customer_code = f"PR-{customer.id:04d}"
                 customer.save(update_fields=['customer_code'])
 
-            # Handle files (photo, signature)
+            # Handle files (photo, signature - multipart or base64)
             if 'customer_photo' in request.FILES:
                 customer.customer_photo = request.FILES['customer_photo']
             if 'customer_signature' in request.FILES:
                 customer.customer_signature = request.FILES['customer_signature']
+            elif isinstance(data.get('customer_signature'), str) and data.get('customer_signature').strip():
+                import base64
+                from django.core.files.base import ContentFile
+                raw_sig = data.get('customer_signature').strip()
+                try:
+                    sig_ext = 'png'
+                    if ';base64,' in raw_sig:
+                        hdr, b64_sig = raw_sig.split(';base64,', 1)
+                        if 'jpeg' in hdr or 'jpg' in hdr:
+                            sig_ext = 'jpg'
+                    else:
+                        b64_sig = raw_sig
+                    customer.customer_signature = ContentFile(base64.b64decode(b64_sig), name=f"cust_{customer.id}_sig.{sig_ext}")
+                except Exception:
+                    pass
             customer.save()
 
             # Create Device in DB first
@@ -1901,6 +2071,28 @@ class CustomerViewSet(BaseRoleViewSet):
             customer.customer_code = f"PR-{customer.id:04d}"
             customer.save(update_fields=['customer_code'])
 
+        # Auto-generate & store Customer Enrollment Agreement PDF inside Customer Documents
+        raw_consent = data.get('consent_accepted')
+        if raw_consent is None:
+            consent_accepted = True
+        elif isinstance(raw_consent, str):
+            consent_accepted = raw_consent.lower() in ('true', '1', 'yes')
+        else:
+            consent_accepted = bool(raw_consent)
+
+        from accounts.services.agreement_pdf_service import create_or_update_customer_agreement
+        agreement_obj = create_or_update_customer_agreement(
+            customer=customer,
+            device=device,
+            retailer=user,
+            signature_file=None,
+            consent_accepted=consent_accepted,
+            ip_address=get_client_ip(request),
+            actor=user,
+        )
+        agr_url = request.build_absolute_uri(f"/api/customers/{customer.id}/agreement/")
+        agr_pdf_url = request.build_absolute_uri(f"/api/customers/{customer.id}/agreement-pdf/")
+
         return Response({
             "message": "Customer and device successfully enrolled. You can now attach an EMI plan in the next step.",
             "customer": {
@@ -1913,6 +2105,24 @@ class CustomerViewSet(BaseRoleViewSet):
                 "email": customer.email,
                 "customer_photo": photo_url,
                 "customer_signature": sig_url,
+            },
+            "agreement": {
+                "id": agreement_obj.id,
+                "agreement_number": agreement_obj.agreement_number,
+                "status": agreement_obj.status,
+                "consent_accepted": agreement_obj.consent_accepted,
+                "consent_at": agreement_obj.consent_at,
+                "agreement_url": agr_url,
+                "agreement_pdf_url": agr_pdf_url,
+            },
+            "documents": {
+                "customer_photo": photo_url,
+                "customer_signature": sig_url,
+                "agreement_id": agreement_obj.id,
+                "agreement_number": agreement_obj.agreement_number,
+                "agreement_status": agreement_obj.status,
+                "agreement_url": agr_url,
+                "agreement_pdf_url": agr_pdf_url,
             },
             "device": {
                 "id": device.id,
@@ -1995,6 +2205,160 @@ class CustomerViewSet(BaseRoleViewSet):
             customer, request.user, request=request, new_password=new_password
         )
         return Response(data, status=status_code)
+
+    def _authorize_agreement_access(self, user, customer):
+        from .models import is_company_user
+        if is_company_user(user) or user.role == 'SUPER_ADMIN':
+            return True
+        if customer == user:
+            return True
+        return customer in user.get_all_subordinates()
+
+    @action(detail=True, methods=['post'], url_path='sign-agreement')
+    def sign_agreement(self, request, pk=None):
+        """
+        Records Customer Consent + Digital Signature and regenerates the permanent PDF
+        saved inside Customer Documents:
+        POST /api/customers/{id}/sign-agreement/
+        """
+        customer = self.get_object()
+        if not self._authorize_agreement_access(request.user, customer):
+            return Response({"detail": "You do not have permission to sign this agreement."}, status=status.HTTP_403_FORBIDDEN)
+
+        raw_consent = request.data.get('consent_accepted')
+        if raw_consent is None:
+            consent_accepted = True
+        elif isinstance(raw_consent, str):
+            consent_accepted = raw_consent.lower() in ('true', '1', 'yes')
+        else:
+            consent_accepted = bool(raw_consent)
+
+        if not consent_accepted:
+            return Response({"detail": "Customer consent must be accepted to sign the agreement."}, status=status.HTTP_400_BAD_REQUEST)
+
+        sig_file = request.FILES.get('customer_signature') or request.FILES.get('signature')
+        if not sig_file and isinstance(request.data.get('customer_signature') or request.data.get('signature'), str):
+            raw_b64 = (request.data.get('customer_signature') or request.data.get('signature')).strip()
+            if raw_b64:
+                import base64
+                from django.core.files.base import ContentFile
+                try:
+                    ext = 'png'
+                    if ';base64,' in raw_b64:
+                        hdr, b64_str = raw_b64.split(';base64,', 1)
+                        if 'jpg' in hdr or 'jpeg' in hdr:
+                            ext = 'jpg'
+                    else:
+                        b64_str = raw_b64
+                    sig_file = ContentFile(base64.b64decode(b64_str), name=f"cust_{customer.id}_sig.{ext}")
+                except Exception:
+                    return Response({"detail": "Invalid base64 signature data provided."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if sig_file:
+            customer.customer_signature = sig_file
+            customer.save(update_fields=['customer_signature'])
+
+        from accounts.services.agreement_pdf_service import create_or_update_customer_agreement
+        device = customer.registered_devices.order_by('-created_at').first()
+        agreement = create_or_update_customer_agreement(
+            customer=customer,
+            device=device,
+            retailer=customer.parent,
+            signature_file=None,
+            consent_accepted=True,
+            ip_address=get_client_ip(request),
+            actor=request.user,
+        )
+        return Response({
+            "success": True,
+            "message": "Customer consent and digital signature saved; Agreement PDF updated.",
+            "agreement_id": agreement.id,
+            "agreement_number": agreement.agreement_number,
+            "status": agreement.status,
+            "consent_accepted": agreement.consent_accepted,
+            "consent_at": agreement.consent_at,
+            "agreement_url": request.build_absolute_uri(f"/api/customers/{customer.id}/agreement/"),
+            "agreement_pdf_url": request.build_absolute_uri(f"/api/customers/{customer.id}/agreement-pdf/"),
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['get'], url_path='agreement')
+    def agreement(self, request, pk=None):
+        """
+        View Customer Enrollment Agreement details (or download PDF with ?download=pdf):
+        GET /api/customers/{id}/agreement/
+        """
+        customer = self.get_object()
+        if not self._authorize_agreement_access(request.user, customer):
+            return Response({"detail": "You do not have permission to view this agreement."}, status=status.HTTP_403_FORBIDDEN)
+
+        from accounts.models import CustomerAgreement
+        from accounts.services.agreement_pdf_service import create_or_update_customer_agreement
+        agr = CustomerAgreement.objects.filter(customer=customer).order_by('-created_at').first()
+        if not agr or not agr.agreement_pdf:
+            device = customer.registered_devices.order_by('-created_at').first()
+            agr = create_or_update_customer_agreement(
+                customer=customer,
+                device=device,
+                retailer=customer.parent,
+                consent_accepted=True,
+                ip_address=get_client_ip(request),
+                actor=request.user,
+            )
+
+        if str(request.query_params.get('download', '')).lower() == 'pdf':
+            return self._stream_customer_agreement_pdf(agr)
+
+        return Response({
+            "agreement_id": agr.id,
+            "agreement_number": agr.agreement_number,
+            "status": agr.status,
+            "consent_accepted": agr.consent_accepted,
+            "consent_at": agr.consent_at,
+            "customer_id": customer.id,
+            "customer_name": f"{customer.first_name or ''} {customer.last_name or ''}".strip() or customer.username,
+            "mobile_number": customer.mobile_number,
+            "retailer_name": (agr.retailer.business_name or agr.retailer.get_full_name()) if agr.retailer else None,
+            "device_imei": agr.device.imei if agr.device else None,
+            "agreement_pdf_url": request.build_absolute_uri(f"/api/customers/{customer.id}/agreement-pdf/"),
+            "created_at": agr.created_at,
+        })
+
+    @action(detail=True, methods=['get'], url_path='agreement-pdf')
+    def agreement_pdf(self, request, pk=None):
+        """
+        Direct PDF download of Customer Enrollment Agreement saved in Customer Documents:
+        GET /api/customers/{id}/agreement-pdf/
+        """
+        customer = self.get_object()
+        if not self._authorize_agreement_access(request.user, customer):
+            return Response({"detail": "You do not have permission to download this agreement."}, status=status.HTTP_403_FORBIDDEN)
+
+        from accounts.models import CustomerAgreement
+        from accounts.services.agreement_pdf_service import create_or_update_customer_agreement
+        agr = CustomerAgreement.objects.filter(customer=customer).order_by('-created_at').first()
+        if not agr or not agr.agreement_pdf:
+            device = customer.registered_devices.order_by('-created_at').first()
+            agr = create_or_update_customer_agreement(
+                customer=customer,
+                device=device,
+                retailer=customer.parent,
+                consent_accepted=True,
+                ip_address=get_client_ip(request),
+                actor=request.user,
+            )
+        return self._stream_customer_agreement_pdf(agr)
+
+    def _stream_customer_agreement_pdf(self, agr):
+        from django.http import HttpResponse
+        from accounts.services.agreement_pdf_service import render_customer_agreement_pdf_bytes
+        if agr.agreement_pdf and getattr(agr.agreement_pdf, 'path', None) and os.path.isfile(agr.agreement_pdf.path):
+            with open(agr.agreement_pdf.path, 'rb') as f:
+                pdf_bytes = f.read()
+        else:
+            pdf_bytes = render_customer_agreement_pdf_bytes(agr)
+        resp = HttpResponse(pdf_bytes, content_type='application/pdf')
+        resp['Content-Disposition'] = f'inline; filename="Agreement_{agr.agreement_number}.pdf"'
+        return resp
 
     @action(detail=True, methods=['post', 'put', 'patch', 'delete'], url_path='edit-photo')
     def edit_photo(self, request, pk=None):
