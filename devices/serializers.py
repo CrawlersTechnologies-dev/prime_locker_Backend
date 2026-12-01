@@ -30,6 +30,8 @@ class DeviceSerializer(serializers.ModelSerializer):
     retailer_details = serializers.SerializerMethodField(read_only=True)
     distributor_details = serializers.SerializerMethodField(read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    enrollment_status = serializers.SerializerMethodField(read_only=True)
+    enrollment_status_display = serializers.SerializerMethodField(read_only=True)
     lock_status = serializers.SerializerMethodField(read_only=True)
     is_locked = serializers.SerializerMethodField(read_only=True)
     lock_button_on = serializers.SerializerMethodField(read_only=True)
@@ -79,6 +81,8 @@ class DeviceSerializer(serializers.ModelSerializer):
             'loan_account_number',
             'status',
             'status_display',
+            'enrollment_status',
+            'enrollment_status_display',
             'lock_status',
             'is_locked',
             'lock_button_on',
@@ -252,6 +256,28 @@ class DeviceSerializer(serializers.ModelSerializer):
 
     def get_emi_status(self, obj):
         return obj.emi_contract.status if obj.emi_contract else None
+
+    def get_enrollment_status(self, obj):
+        if obj.status == DeviceLockStatus.UNENROLLED or obj.provider_status == 'UNREGISTERED':
+            return 'UNENROLLED'
+        if str(obj.provider_status or '').upper() == 'FAILED':
+            return 'FAILED'
+        if (
+            getattr(obj, 'is_activated', False)
+            or obj.status in [DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED]
+            or str(obj.provider_status or '').upper() in ['ENROLLED', 'ACTIVE', 'LOCKED', 'UNLOCKED']
+        ):
+            return 'ENROLLED'
+        return 'PENDING_ENROLLMENT'
+
+    def get_enrollment_status_display(self, obj):
+        labels = {
+            'ENROLLED': 'Enrolled',
+            'PENDING_ENROLLMENT': 'Pending Enrollment',
+            'FAILED': 'Enrollment Failed',
+            'UNENROLLED': 'Unenrolled',
+        }
+        return labels.get(self.get_enrollment_status(obj), 'Pending Enrollment')
 
     def get_lock_status(self, obj):
         if obj.status == DeviceLockStatus.LOCKED:

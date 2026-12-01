@@ -170,6 +170,24 @@ class DeviceViewSet(viewsets.ModelViewSet):
             y = int(self.request.query_params.get('year') or today_dt.year)
             qs = qs.filter(is_activated=True, activated_at__year=y, activated_at__month=m).distinct()
 
+        enroll_status = (self.request.query_params.get('enrollment_status') or '').strip().upper()
+        if enroll_status:
+            if enroll_status == 'ENROLLED':
+                qs = qs.filter(
+                    Q(is_activated=True)
+                    | Q(status__in=[DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED])
+                    | Q(provider_status__in=['ENROLLED', 'ACTIVE', 'LOCKED', 'UNLOCKED'])
+                ).exclude(status=DeviceLockStatus.UNENROLLED)
+            elif enroll_status in ('PENDING', 'PENDING_ENROLLMENT'):
+                qs = qs.filter(
+                    is_activated=False,
+                    status=DeviceLockStatus.INACTIVE,
+                ).exclude(provider_status='FAILED')
+            elif enroll_status == 'UNENROLLED':
+                qs = qs.filter(Q(status=DeviceLockStatus.UNENROLLED) | Q(provider_status='UNREGISTERED'))
+            elif enroll_status == 'FAILED':
+                qs = qs.filter(provider_status='FAILED')
+
         return qs
 
     def perform_create(self, serializer):
