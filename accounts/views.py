@@ -1021,6 +1021,16 @@ class RetailerViewSet(BaseRoleViewSet):
             else:
                 return queryset.none()
 
+        status_param = (self.request.query_params.get('status') or '').strip().lower()
+        if status_param == 'active':
+            queryset = queryset.filter(is_active=True, approval_step='ACTIVE')
+        elif status_param == 'inactive':
+            from django.db.models import Q
+            queryset = queryset.filter(Q(is_active=False) | ~Q(approval_step='ACTIVE'))
+        elif status_param == 'blocked':
+            from django.db.models import Q
+            queryset = queryset.filter(Q(is_active=False) | Q(approval_step='SUSPENDED'))
+
         return queryset
 
     @action(detail=True, methods=['get'], url_path='bank-details')
@@ -1310,6 +1320,169 @@ class CustomerViewSet(BaseRoleViewSet):
             'emi_contracts__installments'
         )
 
+    def destroy(self, request, *args, **kwargs):
+        """
+        Delete Inactive Customer & Refund 1 Locker Key to Original Key Owner (Item 11):
+        - Rejects deletion if customer has an active device enrollment or pending financial transaction.
+        - Atomically locks customer and activated key (select_for_update) to prevent duplicate refunds.
+        - Refunds exactly 1 key to the original key owner (not the logged-in admin unless admin originally owned it).
+        - Maintains AuditLog with Admin ID, Customer ID, IMEI, timestamp, and Refund Transaction ID.
+        - If refund fails, deletion rolls back atomically.
+        """
+        if request.user.role not in ('SUPER_ADMIN', 'STAFF_OPERATIONS'):
+            return Response(
+                {"detail": "Only Super Admin or Staff Operations can delete inactive customers."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        import uuid
+        from django.db.models import Q
+        from devices.models import Device, DeviceLockStatus
+        from emi.models import CustomerEMIContract, EMIContractStatus, EMIDebitTransaction, EMIDebitTransactionStatus, EMIInstallment, InstallmentStatus
+        from keys.models import DeviceKey, KeyAction, KeyStatus, KeyTransaction
+
+        cust_pk = kwargs.get('pk') or self.kwargs.get('pk')
+        with transaction.atomic():
+            customer = User.objects.select_for_update().filter(pk=cust_pk, role='CUSTOMER').first()
+            if not customer:
+                return Response({"detail": "Inactive customer not found or already deleted."}, status=status.HTTP_404_NOT_FOUND)
+
+            # 1. Block deletion if customer has any active physical device enrollment
+            active_device = Device.objects.filter(customer=customer).filter(
+                Q(is_activated=True) | Q(status__in=[DeviceLockStatus.ACTIVE, DeviceLockStatus.LOCKED])
+            ).first()
+            if active_device:
+                return Response({
+                    "detail": f"Cannot delete customer '{customer.username}' because device {active_device.imei} has an active enrollment ({active_device.status})."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            # 2. Block deletion if customer has any pending financial transaction or active EMI contract
+            pending_contract = CustomerEMIContract.objects.filter(customer=customer).exclude(
+                status=EMIContractStatus.COMPLETED
+            ).first()
+            if pending_contract:
+                return Response({
+                    "detail": f"Cannot delete customer '{customer.username}' because EMI contract #{pending_contract.id} is still {pending_contract.status}."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            pending_inst = EMIInstallment.objects.filter(
+                contract__customer=customer
+            ).exclude(status=InstallmentStatus.PAID).exists()
+            pending_debit = EMIDebitTransaction.objects.filter(
+                contract__customer=customer,
+                status__in=[
+                    EMIDebitTransactionStatus.SCHEDULED,
+                    EMIDebitTransactionStatus.INITIATED,
+                    EMIDebitTransactionStatus.PROCESSING,
+                    EMIDebitTransactionStatus.PENDING,
+                ],
+            ).exists()
+            if pending_inst or pending_debit:
+                return Response({
+                    "detail": f"Cannot delete customer '{customer.username}' due to pending financial transactions or unpaid EMI installments."
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            # 3. Locate the consumed locker key cleanly with row-level lock to stop double-click duplicate refunds
+            device = Device.objects.select_for_update().filter(customer=customer).first()
+            imei = device.imei if device else None
+
+            key_qs = DeviceKey.objects.select_for_update().filter(status=KeyStatus.ACTIVATED)
+            if device and device.activation_key_id:
+                key_obj = key_qs.filter(id=device.activation_key_id).first()
+            else:
+                key_obj = key_qs.filter(
+                    Q(activated_for_customer=customer) | (Q(activated_on_device_id=imei) if imei else Q(pk__in=[]))
+                ).first()
+
+            refund_txn_id = None
+            original_owner = None
+            refunded_key_string = None
+
+            if key_obj:
+                # Duplicate refund guard: confirm no REFUNDED tx already recorded for this customer deletion
+                already_refunded = KeyTransaction.objects.filter(
+                    key=key_obj,
+                    from_user=customer,
+                    action=KeyAction.REFUNDED,
+                ).exists()
+                if already_refunded:
+                    raise serializers.ValidationError({"detail": "Key refund has already been processed for this customer."})
+
+                # Identify ORIGINAL key owner (the retailer/owner who spent the key on activation, NOT logged-in admin)
+                activation_tx = KeyTransaction.objects.filter(
+                    key=key_obj,
+                    action=KeyAction.ACTIVATED,
+                ).order_by('-timestamp', '-id').first()
+
+                original_owner = (
+                    (activation_tx.from_user if activation_tx and activation_tx.from_user else None)
+                    or (device.retailer if device and device.retailer else None)
+                    or key_obj.current_owner
+                )
+                if not original_owner:
+                    raise serializers.ValidationError({"detail": "Unable to identify original key owner for refund. Customer deletion aborted."})
+
+                # Atomically return key to original owner's available wallet
+                key_obj.current_owner = original_owner
+                key_obj.status = KeyStatus.AVAILABLE
+                key_obj.activated_on_device_id = None
+                key_obj.activated_for_customer = None
+                key_obj.activated_at = None
+                key_obj.save(update_fields=[
+                    'current_owner', 'status', 'activated_on_device_id', 'activated_for_customer', 'activated_at'
+                ])
+
+                refund_tx = KeyTransaction.objects.create(
+                    batch_id=uuid.uuid4(),
+                    key=key_obj,
+                    from_user=customer,
+                    to_user=original_owner,
+                    action=KeyAction.REFUNDED,
+                    notes=f"Refunded 1 locker key on deletion of inactive customer #{customer.id} (IMEI: {imei or 'N/A'}) by Admin #{request.user.id}",
+                )
+                refund_txn_id = f"TXN-REF-{refund_tx.id:06d}"
+                refunded_key_string = key_obj.key_string
+
+            deleted_cust_id = customer.id
+            deleted_username = customer.username
+
+            AuditLog.objects.create(
+                user=request.user,
+                action="DELETED_INACTIVE_CUSTOMER_WITH_KEY_REFUND",
+                ip_address=get_client_ip(request),
+                details={
+                    "admin_id": request.user.id,
+                    "admin_username": request.user.username,
+                    "customer_id": deleted_cust_id,
+                    "customer_username": deleted_username,
+                    "imei": imei,
+                    "refunded_key": refunded_key_string,
+                    "original_owner_id": original_owner.id if original_owner else None,
+                    "original_owner_username": original_owner.username if original_owner else None,
+                    "refund_transaction_id": refund_txn_id,
+                    "deleted_at": timezone.now().isoformat(),
+                },
+            )
+
+            customer.delete()
+
+        return Response({
+            "success": True,
+            "message": f"Inactive customer '{deleted_username}' deleted permanently." + (
+                f" 1 key ({refunded_key_string}) refunded to {original_owner.username}." if refunded_key_string else ""
+            ),
+            "deleted_customer_id": deleted_cust_id,
+            "imei": imei,
+            "refunded_keys_count": 1 if refunded_key_string else 0,
+            "refunded_key_string": refunded_key_string,
+            "original_key_owner": {
+                "id": original_owner.id,
+                "username": original_owner.username,
+                "role": original_owner.role,
+            } if original_owner else None,
+            "refund_transaction_id": refund_txn_id,
+        }, status=status.HTTP_200_OK)
+
     def partial_update(self, request, *args, **kwargs):
         customer = self.get_object()
         if request.user.role == 'RETAILER':
@@ -1410,21 +1583,32 @@ class CustomerViewSet(BaseRoleViewSet):
                     {"detail": "Field 'imei' is required for device enrollment."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            from devices.imei_lookup import lookup_imei, is_placeholder_device_name
             detected = lookup_imei(imei)
-            brand = client_brand or detected.get('brand', 'Android Device')
+            if client_brand and not is_placeholder_device_name(brand=client_brand):
+                brand = str(client_brand).strip()
+            elif detected.get('is_identified'):
+                brand = detected.get('brand', 'Android')
+            else:
+                brand = detected.get('brand', 'Android')
 
             # Real model prioritization: strictly use client-sent model if provided; do NOT let TAC guess overwrite it
-            if client_model and not str(client_model).startswith('Model TAC-'):
+            if client_model and not is_placeholder_device_name(model=client_model):
                 model = str(client_model).strip()
             elif detected.get('is_identified'):
-                model = detected.get('model', f"Model {imei[:8]}")
+                model = detected.get('model', '')
             else:
-                model = client_model or detected.get('model', f"Model {imei[:8]}")
+                model = ''
 
             device_category = data.get('device_category') or detected.get('device_category', DeviceCategory.MOBILE)
             os_type = data.get('os_type') or detected.get('os_type', OSType.ANDROID)
             device_state = data.get('device_state', DeviceScannerState.NEW)
-            device_name = client_device_name or f"{brand} {model}".strip()
+            if client_device_name and not is_placeholder_device_name(device_name=client_device_name):
+                device_name = str(client_device_name).strip()
+            elif model:
+                device_name = f"{brand} {model}".strip()
+            else:
+                device_name = f"{brand} ({imei[-4:]})".strip()
             lock_provider = data.get('lock_provider')
             if not lock_provider:
                 mdm_type = (data.get('mdm_type') or '').upper()
@@ -1542,6 +1726,7 @@ class CustomerViewSet(BaseRoleViewSet):
             customer.save()
 
             # Create Device in DB first
+            retailer_wallpaper_url = getattr(user, 'default_wallpaper_url', None) if lock_provider != LockProvider.ROCKETPAY else None
             device = Device.objects.create(
                 customer=customer,
                 retailer=user,
@@ -1561,7 +1746,10 @@ class CustomerViewSet(BaseRoleViewSet):
                 status=DeviceLockStatus.INACTIVE,
                 is_activated=False,
                 lock_provider=lock_provider,
-                provider_status='PENDING'
+                provider_status='PENDING',
+                custom_wallpaper_url=retailer_wallpaper_url,
+                wallpaper_locked=bool(retailer_wallpaper_url),
+                wallpaper_history=[retailer_wallpaper_url] if retailer_wallpaper_url else []
             )
 
             # Enrol with RocketPay if lock_provider is ROCKETPAY
@@ -1602,14 +1790,16 @@ class CustomerViewSet(BaseRoleViewSet):
                     device.save(update_fields=['provider_device_id', 'provider_status'])
             elif lock_provider == LockProvider.PARTNER_MDM:
                 from devices.services.partner_mdm_service import PartnerMDMService
-                loan_data = {
-                    'device_price': data.get('device_price') or data.get('price', 15000),
-                    'down_payment': data.get('down_payment', 0),
-                    'processing_fee': data.get('processing_fee', 0),
-                    'number_of_emi': data.get('number_of_emi') or data.get('emi_months', 6),
-                    'monthly_emi': data.get('monthly_emi', 2000),
-                    'first_emi_date': data.get('first_emi_date') or str(timezone.localdate())
-                }
+                loan_data = {}
+                if data.get('monthly_emi') or data.get('number_of_emi') or data.get('emi_months'):
+                    loan_data = {
+                        'device_price': data.get('device_price') or data.get('price'),
+                        'down_payment': data.get('down_payment', 0),
+                        'processing_fee': data.get('processing_fee', 0),
+                        'number_of_emi': data.get('number_of_emi') or data.get('emi_months'),
+                        'monthly_emi': data.get('monthly_emi'),
+                        'first_emi_date': data.get('first_emi_date')
+                    }
                 pm_result = PartnerMDMService.enroll_device(
                     device=device,
                     customer_name=full_name,
@@ -1730,6 +1920,7 @@ class CustomerViewSet(BaseRoleViewSet):
                 "serial_number": device.serial_number,
                 "brand": device.brand,
                 "model": device.model,
+                "device_name": device.device_name,
                 "device_category": device.device_category,
                 "os_type": device.os_type,
                 "device_state": device.device_state,
@@ -1737,6 +1928,8 @@ class CustomerViewSet(BaseRoleViewSet):
                 "loan_provider_display": device.get_loan_provider_display(),
                 "loan_account_number": device.loan_account_number,
                 "status": device.status,
+                "emi_schedule_exists": False,
+                "emi_schedule": None,
                 "lock_provider": device.lock_provider,
                 "provider_device_id": device.provider_device_id,
                 "provider_status": device.provider_status,
@@ -2523,36 +2716,17 @@ class DashboardView(APIView):
         }
 
         # 3. Financial & Collection KPIs
-        from datetime import timedelta
+        from .dashboard_service import (
+            resolve_date_range,
+            build_today_key_usage,
+            build_business_network_stats,
+            build_key_usage_analytics,
+            build_super_distributor_stats,
+        )
         range_param = request.query_params.get('range', '').lower()
         start_date_str = request.query_params.get('start_date')
         end_date_str = request.query_params.get('end_date')
-
-        start_date = None
-        end_date = today
-
-        if range_param == 'today':
-            start_date = today
-            end_date = today
-        elif range_param == '7d':
-            start_date = today - timedelta(days=7)
-            end_date = today
-        elif range_param == '30d':
-            start_date = today - timedelta(days=30)
-            end_date = today
-        elif range_param == 'this_month':
-            start_date = today.replace(day=1)
-            end_date = today
-        elif start_date_str:
-            try:
-                start_date = timezone.datetime.strptime(start_date_str, '%Y-%m-%d').date()
-            except ValueError:
-                start_date = None
-            if end_date_str:
-                try:
-                    end_date = timezone.datetime.strptime(end_date_str, '%Y-%m-%d').date()
-                except ValueError:
-                    end_date = today
+        start_date, end_date, today = resolve_date_range(range_param, start_date_str, end_date_str)
 
         installments_qs = EMIInstallment.objects.filter(contract__retailer_id__in=retailer_ids)
 
@@ -2727,6 +2901,17 @@ class DashboardView(APIView):
             except Exception:
                 rocketpay_wallet = {"outstanding": 0, "low_balance_warning": True}
 
+        today_key_usage = build_today_key_usage(today)
+        business_network_stats = build_business_network_stats(downline_qs, today)
+        dashboard_analytics = build_key_usage_analytics(downline_qs, start_date=start_date, end_date=end_date, today=today)
+        super_distributor_summary = None
+        if user.role in ('SUPER_DISTRIBUTOR', 'SUPER_ADMIN'):
+            super_distributor_summary = build_super_distributor_stats(
+                user,
+                month=request.query_params.get('month'),
+                year=request.query_params.get('year'),
+            )
+
         return Response({
             "user_profile": {
                 "id": user.id,
@@ -2734,6 +2919,7 @@ class DashboardView(APIView):
                 "username": user.username,
                 "role": user.role,
                 "business_name": user.business_name,
+                "preferred_language": getattr(user, 'preferred_language', 'EN'),
                 "available_keys": available_keys,
                 "available_key_count": available_keys,
                 "available_keys_count": available_keys,
@@ -2756,6 +2942,10 @@ class DashboardView(APIView):
             "declined_key_requests": rejected_requests,
             "total_key_requests": pending_requests + approved_requests + rejected_requests,
             "network_kpis": network_kpis,
+            "business_network_stats": business_network_stats,
+            "today_key_usage": today_key_usage,
+            "analytics": dashboard_analytics,
+            "super_distributor_dashboard": super_distributor_summary,
             "device_and_emi_kpis": device_and_emi_kpis,
             "financial_kpis": financial_kpis,
             "commission_kpis": commission_kpis,
@@ -2923,6 +3113,8 @@ class CurrentUserView(APIView):
             "mobile_number": user.mobile_number,
             "alternate_mobile_number": user.alternate_mobile_number,
             "business_name": user.business_name,
+            "preferred_language": getattr(user, 'preferred_language', 'EN') or 'EN',
+            "default_wallpaper_url": getattr(user, 'default_wallpaper_url', None),
             "store_phone": user.store_phone,
             "logo": logo_url,
             "state": user.state,
@@ -3555,12 +3747,26 @@ class DeviceActivateAuthView(APIView):
                 device.fcm_token = fcm_token
             if app_version:
                 device.app_version = app_version
-            if brand and not device.brand:
+
+            from devices.imei_lookup import is_placeholder_device_name
+            if brand and is_placeholder_device_name(brand=device.brand):
                 device.brand = brand
-            if model and not device.model:
+            elif brand and not device.brand:
+                device.brand = brand
+            if model and (is_placeholder_device_name(model=device.model) or not device.model):
                 device.model = model
+                eff_brand = brand or device.brand or ''
+                device.device_name = f"{eff_brand} {model}".strip() or device.device_name
+            elif brand and is_placeholder_device_name(device_name=device.device_name):
+                device.device_name = f"{device.brand} {device.model or ''}".strip()
+
             device.last_online_at = timezone.now()
             device.save()
+            try:
+                from devices.services.realtime_sync import publish_device_sync_event
+                publish_device_sync_event(device, event_type="DEVICE_ACTIVATED")
+            except Exception:
+                pass
 
         # Generate customer-scoped JWT tokens
         from rest_framework_simplejwt.tokens import RefreshToken
@@ -3653,6 +3859,16 @@ class DeviceActivateAuthView(APIView):
                 "mobile_number": r_phone,
                 "phone": r_phone
             } if retailer else None,
+            "emi_schedule_exists": bool(contract),
+            "emi_schedule": {
+                "id": contract.id,
+                "status": contract.status,
+                "total_amount": str(contract.total_amount),
+                "monthly_emi_amount": str(contract.monthly_emi_amount),
+                "total_emis": contract.tenure_months,
+                "paid_emis": contract.paid_installments_count,
+                "pending_emis": contract.remaining_installments_count,
+            } if contract else None,
             "contract": {
                 "id": contract.id,
                 "status": contract.status,
@@ -4103,4 +4319,176 @@ class UserPasswordResetView(APIView):
             target_user, request.user, request=request, new_password=new_password
         )
         return Response(data, status=status_code)
+
+
+class SuperDistributorDashboardView(APIView):
+    """
+    Super Distributor Dashboard (Item 14):
+    GET /api/dashboard/super-distributor/?month=12&year=2026
+    Returns: Active Retailers, Inactive Retailers, Today's Activations (server date),
+    Monthly Activations (filterable by month & year), and drill-down URLs.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        if user.role not in ('SUPER_DISTRIBUTOR', 'SUPER_ADMIN') and not is_company_user(user):
+            return Response(
+                {"detail": "Only Super Distributors or Company Admin can view Super Distributor dashboard."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        month = request.query_params.get('month')
+        year = request.query_params.get('year')
+        try:
+            if month:
+                m_int = int(month)
+                if not 1 <= m_int <= 12:
+                    return Response({"detail": "month must be between 1 and 12."}, status=status.HTTP_400_BAD_REQUEST)
+            if year:
+                int(year)
+        except ValueError:
+            return Response({"detail": "Invalid month or year parameter."}, status=status.HTTP_400_BAD_REQUEST)
+
+        from .dashboard_service import build_super_distributor_stats
+        stats = build_super_distributor_stats(user, month=month, year=year)
+        return Response({"success": True, **stats})
+
+
+class UserKeyUsageReportView(APIView):
+    """
+    Key Usage by User Type Report (Item 9):
+    GET /api/dashboard/user-key-usage/?role=RETAILER|DISTRIBUTOR|SUPER_DISTRIBUTOR
+    Returns Account Name, Available Balance, Used Keys, and Transferred Keys.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        if not (is_company_user(user) or user.role in ('SUPER_DISTRIBUTOR', 'DISTRIBUTOR')):
+            return Response({"detail": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
+        role_filter = (request.query_params.get('role') or 'RETAILER').strip().upper()
+        if role_filter not in ('RETAILER', 'DISTRIBUTOR', 'SUPER_DISTRIBUTOR'):
+            return Response(
+                {"detail": "Invalid role filter. Must be RETAILER, DISTRIBUTOR, or SUPER_DISTRIBUTOR."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        allowed_ids = None
+        if not is_company_user(user):
+            allowed_ids = [u.id for u in get_all_downstream_users(user) if u.role == role_filter]
+
+        from .dashboard_service import build_user_key_usage_report
+        rows = build_user_key_usage_report(role_code=role_filter, allowed_user_ids=allowed_ids)
+        return Response({
+            "role": role_filter,
+            "count": len(rows),
+            "report": rows,
+        })
+
+
+class KeyUsageReportView(APIView):
+    """
+    Date-wise & Monthly Key Usage Report (Item 9):
+    GET /api/dashboard/key-usage-report/?range=today|yesterday|7d|30d|this_month&start_date=...&end_date=...
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        if not is_company_user(user):
+            return Response({"detail": "Admin access required."}, status=status.HTTP_403_FORBIDDEN)
+
+        from .dashboard_service import resolve_date_range, build_today_key_usage, build_key_usage_analytics
+        start_date, end_date, today = resolve_date_range(
+            request.query_params.get('range'),
+            request.query_params.get('start_date'),
+            request.query_params.get('end_date'),
+        )
+        today_usage = build_today_key_usage(today)
+        analytics = build_key_usage_analytics(User.objects.all(), start_date=start_date, end_date=end_date, today=today)
+        return Response({
+            "today_key_usage": today_usage,
+            "analytics": analytics,
+        })
+
+
+SUPPORTED_LANGUAGES = [
+    {"code": "EN", "name": "English", "native_name": "English"},
+    {"code": "KN", "name": "Kannada", "native_name": "ಕನ್ನಡ"},
+    {"code": "HI", "name": "Hindi", "native_name": "हिंदी"},
+    {"code": "TE", "name": "Telugu", "native_name": "తెలుగు"},
+    {"code": "TA", "name": "Tamil", "native_name": "தமிழ்"},
+    {"code": "UR", "name": "Urdu", "native_name": "اردو"},
+    {"code": "MR", "name": "Marathi", "native_name": "मराठी"},
+    {"code": "GU", "name": "Gujarati", "native_name": "ગુજરાતી"},
+]
+
+
+class SupportedLanguagesView(APIView):
+    """
+    App Language Theme List (Item 10B):
+    GET /api/auth/languages/
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response({"languages": SUPPORTED_LANGUAGES})
+
+
+class LanguageThemeView(APIView):
+    """
+    App Language Theme Selection (Item 10B):
+    GET  /api/auth/language/ : Returns user's current language + supported options
+    POST /api/auth/language/ : Sets user's preferred language (EN, KN, HI, TE, TA, UR, MR, GU)
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        curr = getattr(request.user, 'preferred_language', 'EN') or 'EN'
+        lang_obj = next((l for l in SUPPORTED_LANGUAGES if l['code'] == curr), SUPPORTED_LANGUAGES[0])
+        return Response({
+            "preferred_language": curr,
+            "language": lang_obj,
+            "supported_languages": SUPPORTED_LANGUAGES,
+        })
+
+    def post(self, request):
+        raw_code = str(request.data.get('language') or request.data.get('preferred_language') or request.data.get('code') or '').strip().upper()
+        valid_codes = {l['code'] for l in SUPPORTED_LANGUAGES}
+        # Allow matching by name as well
+        if raw_code not in valid_codes:
+            by_name = next((l['code'] for l in SUPPORTED_LANGUAGES if l['name'].upper() == raw_code), None)
+            raw_code = by_name or raw_code
+
+        if raw_code not in valid_codes:
+            return Response({
+                "detail": f"Unsupported language '{raw_code}'. Choose one of: {sorted(valid_codes)}"
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        user = request.user
+        user.preferred_language = raw_code
+        user.save(update_fields=['preferred_language'])
+
+        AuditLog.objects.create(
+            user=user,
+            action="UPDATED_APP_LANGUAGE",
+            ip_address=get_client_ip(request),
+            details={"preferred_language": raw_code},
+        )
+        lang_obj = next(l for l in SUPPORTED_LANGUAGES if l['code'] == raw_code)
+        return Response({
+            "success": True,
+            "message": f"App language updated to {lang_obj['name']} ({lang_obj['native_name']}).",
+            "preferred_language": raw_code,
+            "language": lang_obj,
+        })
+
+    def patch(self, request):
+        return self.post(request)
+
+    def put(self, request):
+        return self.post(request)
+
 

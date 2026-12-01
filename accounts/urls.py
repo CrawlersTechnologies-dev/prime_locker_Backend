@@ -38,6 +38,11 @@ from .views import (
     UserRoleTransferView,
     UserParentReassignView,
     UserPasswordResetView,
+    SuperDistributorDashboardView,
+    UserKeyUsageReportView,
+    KeyUsageReportView,
+    SupportedLanguagesView,
+    LanguageThemeView,
 )
 
 router = DefaultRouter()
@@ -70,11 +75,16 @@ urlpatterns = [
     path('auth/login-otp/verify/', LoginOTPVerifyView.as_view(), name='login_otp_verify'),
     path('auth/otp/send/', LoginOTPSendView.as_view(), name='otp_send_alias'),
     path('auth/otp/login/', LoginOTPVerifyView.as_view(), name='otp_login_alias'),
+    path('auth/languages/', SupportedLanguagesView.as_view(), name='auth_supported_languages'),
+    path('auth/language/', LanguageThemeView.as_view(), name='auth_language_theme'),
     path('retailer/bank-details/', RetailerBankDetailsView.as_view(), name='retailer_bank_details'),
     path('retailer/bank-details/verify/', RetailerBankVerifyView.as_view(), name='retailer_bank_verify'),
     path('retailer/upi-mandate/register/', RetailerUPIMandateRegisterView.as_view(), name='retailer_upi_mandate_register'),
     path('retailer/upi-mandate/status/', RetailerUPIMandateStatusView.as_view(), name='retailer_upi_mandate_status'),
     path('dashboard/', DashboardView.as_view(), name='main-dashboard'),
+    path('dashboard/super-distributor/', SuperDistributorDashboardView.as_view(), name='super_distributor_dashboard'),
+    path('dashboard/user-key-usage/', UserKeyUsageReportView.as_view(), name='user_key_usage_report'),
+    path('dashboard/key-usage-report/', KeyUsageReportView.as_view(), name='key_usage_report'),
     path('settings/', PlatformSettingsView.as_view(), name='platform_settings'),
     path('support-contacts/', SupportContactsView.as_view(), name='support_contacts'),
     path('settings/terms-and-conditions/', RetailerTermsAndConditionsView.as_view(), name='retailer_terms_and_conditions'),

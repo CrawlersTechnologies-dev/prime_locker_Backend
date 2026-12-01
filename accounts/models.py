@@ -75,6 +75,26 @@ class User(AbstractUser):
     allowed_devices = models.JSONField(default=list, blank=True)
     grace_period = models.PositiveIntegerField(default=3)
     max_devices = models.PositiveIntegerField(default=100)
+    default_wallpaper = models.FileField(upload_to='retailer_wallpapers/', null=True, blank=True)
+    default_wallpaper_url = models.URLField(max_length=500, null=True, blank=True)
+    previous_wallpaper_url = models.URLField(max_length=500, null=True, blank=True)
+    wallpaper_history = models.JSONField(default=list, blank=True)
+
+    # App Language Theme Preference
+    preferred_language = models.CharField(
+        max_length=10,
+        default='EN',
+        choices=[
+            ('EN', 'English'),
+            ('KN', 'ಕನ್ನಡ (Kannada)'),
+            ('HI', 'हिंदी (Hindi)'),
+            ('TE', 'తెలుగు (Telugu)'),
+            ('TA', 'தமிழ் (Tamil)'),
+            ('UR', 'اردو (Urdu)'),
+            ('MR', 'मराठी (Marathi)'),
+            ('GU', 'ગુજરાતી (Gujarati)'),
+        ],
+    )
 
     # Customer Specific Fields
     customer_code = models.CharField(max_length=30, null=True, blank=True, unique=True, db_index=True)

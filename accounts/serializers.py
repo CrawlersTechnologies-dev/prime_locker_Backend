@@ -58,6 +58,8 @@ def build_auth_user_payload(user):
         'mobile_number': user.mobile_number,
         'business_name': user.business_name,
         'has_mpin': bool(getattr(user, 'has_mpin', False)),
+        'preferred_language': getattr(user, 'preferred_language', 'EN') or 'EN',
+        'default_wallpaper_url': getattr(user, 'default_wallpaper_url', None),
     }
 
 
@@ -79,7 +81,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'email', 'mobile_number', 'password', 'role', 'parent',
-            'first_name', 'last_name', 'business_name', 'has_mpin', 'is_active', 'date_joined'
+            'first_name', 'last_name', 'business_name', 'has_mpin', 'preferred_language', 'is_active', 'date_joined'
         ]
         read_only_fields = ['id', 'has_mpin', 'date_joined']
 
@@ -446,7 +448,8 @@ class RetailerSerializer(SuperDistributorSerializer):
     """Retailer uses similar fields plus store/device configurations and synced bank/mandate summary."""
     class Meta(SuperDistributorSerializer.Meta):
         fields = SuperDistributorSerializer.Meta.fields + [
-            'store_phone', 'district', 'allowed_devices', 'grace_period', 'max_devices'
+            'store_phone', 'district', 'allowed_devices', 'grace_period', 'max_devices',
+            'default_wallpaper_url', 'preferred_language'
         ]
 
     def to_representation(self, instance):
@@ -472,6 +475,8 @@ class CustomerSerializer(serializers.ModelSerializer):
     contract_summary = serializers.SerializerMethodField(read_only=True)
     documents = serializers.SerializerMethodField(read_only=True)
     emi_status = serializers.SerializerMethodField(read_only=True)
+    emi_schedule_exists = serializers.SerializerMethodField(read_only=True)
+    emi_schedule = serializers.SerializerMethodField(read_only=True)
     status = serializers.SerializerMethodField(read_only=True)
     customer_status = serializers.SerializerMethodField(read_only=True)
     can_edit = serializers.SerializerMethodField(read_only=True)
@@ -484,14 +489,16 @@ class CustomerSerializer(serializers.ModelSerializer):
             'address', 'city', 'state', 'pincode', 
             'customer_photo', 'customer_signature',
             'id_type', 'id_number', 'masked_id_number', 'id_front_image', 'id_back_image',
-            'signed_emi_agreement_flag', 'draft_status',
+            'signed_emi_agreement_flag', 'draft_status', 'preferred_language',
             'password', 'parent', 'role', 'is_active', 'date_joined',
             'device_summary', 'contract_summary', 'documents', 'emi_status',
+            'emi_schedule_exists', 'emi_schedule',
             'status', 'customer_status', 'can_edit', 'is_device_activated'
         ]
         read_only_fields = [
             'id', 'customer_code', 'date_joined', 'role', 'parent', 'is_active', 'masked_id_number',
             'device_summary', 'contract_summary', 'documents', 'emi_status',
+            'emi_schedule_exists', 'emi_schedule',
             'status', 'customer_status', 'can_edit', 'is_device_activated'
         ]
 
@@ -566,8 +573,19 @@ class CustomerSerializer(serializers.ModelSerializer):
             "device_name": device.device_name,
             "device_category": device.device_category,
             "status": device.status,
+            "lock_status": "LOCKED" if device.status == 'LOCKED' else ("UNLOCKED" if device.status == 'ACTIVE' else device.status),
+            "is_locked": device.status == 'LOCKED',
+            "lock_button_on": device.status == 'LOCKED',
             "is_online": device.is_online,
+            "connectivity_status": device.connectivity_status,
+            "indicator_color": device.indicator_color,
+            "last_seen_at": device.last_online_at,
+            "last_unlocked_at": getattr(device, 'last_unlocked_at', None),
+            "last_unlock_method": getattr(device, 'last_unlock_method', None),
+            "last_unlock_status": getattr(device, 'last_unlock_status', None),
             "is_activated": getattr(device, 'is_activated', False),
+            "custom_wallpaper_url": device.custom_wallpaper_url,
+            "previous_wallpaper_url": getattr(device, 'previous_wallpaper_url', None),
             "lock_provider": device.lock_provider,
             "provider_device_id": device.provider_device_id,
             "provider_status": device.provider_status,
@@ -675,6 +693,46 @@ class CustomerSerializer(serializers.ModelSerializer):
         if has_overdue or contract.status == 'LOCKED':
             return 'overdue'
         return 'on_emi'
+
+    def get_emi_schedule_exists(self, obj):
+        return bool(self._get_contract(obj))
+
+    def get_emi_schedule(self, obj):
+        contract = self._get_contract(obj)
+        if not contract:
+            return None
+        from emi.models import InstallmentStatus
+        if hasattr(contract, '_prefetched_objects_cache') and 'installments' in contract._prefetched_objects_cache:
+            insts = sorted(contract.installments.all(), key=lambda i: i.installment_number)
+        else:
+            insts = list(contract.installments.all().order_by('installment_number'))
+        paid_emis = sum(1 for i in insts if i.status == InstallmentStatus.PAID)
+        pending_emis = sum(1 for i in insts if i.status != InstallmentStatus.PAID)
+        upcoming = [i for i in insts if i.status != InstallmentStatus.PAID]
+        next_due = upcoming[0].due_date.isoformat() if upcoming and upcoming[0].due_date else None
+        return {
+            "contract_id": contract.id,
+            "status": contract.status,
+            "total_loan_amount": str(contract.total_amount),
+            "financed_amount": str(contract.financed_amount),
+            "emi_amount": str(contract.monthly_emi_amount),
+            "total_emis": len(insts) or contract.tenure_months,
+            "paid_emis": paid_emis,
+            "pending_emis": pending_emis,
+            "next_emi_due_date": next_due,
+            "payment_history": [
+                {
+                    "installment_number": i.installment_number,
+                    "due_date": i.due_date.isoformat() if i.due_date else None,
+                    "amount": str(i.amount),
+                    "paid_amount": str(i.paid_amount),
+                    "status": i.status,
+                    "payment_mode": i.payment_mode,
+                    "collection_date": i.collection_date.isoformat() if i.collection_date else None,
+                }
+                for i in insts
+            ],
+        }
 
     def validate_email(self, value):
         if value:
