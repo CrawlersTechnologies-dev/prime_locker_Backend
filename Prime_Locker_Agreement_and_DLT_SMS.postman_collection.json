@@ -50,6 +50,21 @@
             "key": "payout_id",
             "value": "1",
             "type": "string"
+        },
+        {
+            "key": "retailer_username",
+            "value": "8867538192",
+            "type": "string"
+        },
+        {
+            "key": "retailer_password",
+            "value": "Retailer@123",
+            "type": "string"
+        },
+        {
+            "key": "retailer_id",
+            "value": "31",
+            "type": "string"
         }
     ],
     "item": [
@@ -84,7 +99,19 @@
                         },
                         "description": "Authenticates retailer, distributor, or admin and returns JWT access and refresh tokens along with has_mpin status."
                     },
-                    "response": []
+                    "response": [],
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "type": "text/javascript",
+                                "exec": [
+                                    "const jsonData = pm.response.json();",
+                                    "if (jsonData.access) { pm.collectionVariables.set('access_token', jsonData.access); }"
+                                ]
+                            }
+                        }
+                    ]
                 },
                 {
                     "name": "1.2 Send Login OTP (Registered Mobile Only)",
