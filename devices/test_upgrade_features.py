@@ -382,3 +382,64 @@ class PrimeLockerProDeviceUpgradeTests(TestCase):
         new_dev.refresh_from_db()
         self.assertIsNone(new_dev.custom_wallpaper_url)
         self.assertFalse(new_dev.wallpaper_locked)
+
+    def test_16_location_tracking_all_paths(self):
+        # 1. High-precision GPS (>7 decimals, >10 digits total) via heartbeat must NOT 400
+        hb = self.anon_client.post('/api/devices/heartbeat/', {
+            'imei': self.device.imei,
+            'latitude': 28.613939123456,
+            'longitude': 122.084057512345,
+            'accuracy': 11.5,
+            'address': 'Sector 18, Gurugram',
+        }, format='json')
+        self.assertEqual(hb.status_code, status.HTTP_200_OK, hb.data)
+        self.device.refresh_from_db()
+        self.assertAlmostEqual(float(self.device.current_latitude), 28.6139391, places=6)
+        self.assertAlmostEqual(float(self.device.current_longitude), 122.0840575, places=6)
+        self.assertEqual(self.device.current_address, 'Sector 18, Gurugram')
+        self.assertAlmostEqual(self.device.location_history.first().accuracy, 11.5)
+
+        # 2. Aliases (lat/lng/accuracy) & 0.0 latitude via POST /api/devices/{id}/location/
+        loc_post = self.admin_client.post(f'/api/devices/{self.device.id}/location/', {
+            'lat': 0.0,
+            'lng': 77.594562789,
+            'accuracy': 5.0,
+            'address': 'Equator Test Point',
+        }, format='json')
+        self.assertEqual(loc_post.status_code, status.HTTP_200_OK, loc_post.data)
+        self.assertTrue(loc_post.data['is_available'])
+        self.assertEqual(loc_post.data['latitude'], 0.0)
+        self.assertAlmostEqual(loc_post.data['longitude'], 77.5945628, places=6)
+
+        # 3. Live nested PartnerMDM response extraction on GET /api/devices/{id}/location/
+        fresh_pm = Device.objects.create(
+            imei='861234000000099', brand='Vivo', model='Y20', os_type=OSType.ANDROID,
+            lock_provider=LockProvider.PARTNER_MDM, customer=self.customer, retailer=self.retailer,
+            status=DeviceLockStatus.ACTIVE, is_activated=True,
+        )
+        with patch('devices.services.partner_mdm_service.PartnerMDMService._is_sim_mode', return_value=False), \
+             patch('devices.services.partner_mdm_service.PartnerMDMService._call_api', return_value={
+                 'success': True, 'data': {'latitude': 12.971598765, 'longitude': 77.594562765, 'address': 'MG Road, Bengaluru', 'accuracy': 8.2}
+             }):
+            pm_loc = self.admin_client.get(f'/api/devices/{fresh_pm.id}/location/')
+        self.assertEqual(pm_loc.status_code, status.HTTP_200_OK, pm_loc.data)
+        self.assertTrue(pm_loc.data['is_available'])
+        self.assertAlmostEqual(pm_loc.data['latitude'], 12.9715988, places=6)
+        self.assertEqual(pm_loc.data['address'], 'MG Road, Bengaluru')
+
+        # 4. RocketPay webhook location callback saves coordinates
+        rp_dev = Device.objects.create(
+            imei='861234000000088', brand='Samsung', model='A15', os_type=OSType.ANDROID,
+            lock_provider=LockProvider.ROCKETPAY, provider_device_id='RP-KEY-88',
+            customer=self.customer, retailer=self.retailer, status=DeviceLockStatus.ACTIVE, is_activated=True,
+        )
+        from devices.services.rocketpay_service import RocketPayService
+        res = RocketPayService.process_webhook_payload({
+            'event': 'device.location',
+            'device_id': 'RP-KEY-88',
+            'location': {'latitude': 19.076090123, 'longitude': 72.877426123, 'address': 'Bandra, Mumbai'},
+        })
+        self.assertEqual(res['status'], 'processed')
+        rp_dev.refresh_from_db()
+        self.assertAlmostEqual(float(rp_dev.current_latitude), 19.0760901, places=6)
+        self.assertEqual(rp_dev.current_address, 'Bandra, Mumbai')

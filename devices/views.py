@@ -62,6 +62,64 @@ ROCKETPAY_APP_MAP = {
     'com.google.android.apps.maps': 'GOOGLE_MAPS',
 }
 
+def _extract_coords(data):
+    """Extracts (latitude, longitude, address, accuracy) from flat or nested provider/device payloads."""
+    if not isinstance(data, dict):
+        return None, None, None, None
+    loc = data.get('location') if isinstance(data.get('location'), dict) else data
+    for nested_key in ('details', 'data'):
+        if isinstance(loc.get(nested_key), dict) and loc.get('latitude') is None and loc.get('lat') is None:
+            loc = loc[nested_key]
+    lat = loc.get('latitude') if loc.get('latitude') is not None else (
+        loc.get('current_latitude') if loc.get('current_latitude') is not None else loc.get('lat')
+    )
+    lng = loc.get('longitude') if loc.get('longitude') is not None else (
+        loc.get('current_longitude') if loc.get('current_longitude') is not None else (
+            loc.get('lng') if loc.get('lng') is not None else (
+                loc.get('lon') if loc.get('lon') is not None else loc.get('long')
+            )
+        )
+    )
+    addr = loc.get('address') if loc.get('address') is not None else (loc.get('current_address') or data.get('address'))
+    acc = loc.get('accuracy') if loc.get('accuracy') is not None else data.get('accuracy')
+    return lat, lng, addr, acc
+
+
+def _save_device_location(device, lat_raw, lng_raw, addr=None, accuracy_raw=None, save_device=True):
+    """Validates, rounds to 7 decimal places, saves Device location fields & logs DeviceLocationLog."""
+    if lat_raw is None or lng_raw is None or lat_raw == '' or lng_raw == '':
+        return False
+    try:
+        lat = round(float(lat_raw), 7)
+        lng = round(float(lng_raw), 7)
+    except (ValueError, TypeError):
+        return False
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return False
+    acc = None
+    if accuracy_raw is not None and accuracy_raw != '':
+        try:
+            acc = float(accuracy_raw)
+        except (ValueError, TypeError):
+            acc = None
+
+    device.current_latitude = lat
+    device.current_longitude = lng
+    if addr is not None:
+        device.current_address = addr
+    device.last_location_at = timezone.now()
+    if save_device:
+        device.save(update_fields=['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
+    DeviceLocationLog.objects.create(
+        device=device,
+        latitude=lat,
+        longitude=lng,
+        accuracy=acc,
+        address=addr,
+    )
+    return True
+
+
 def is_rocketpay_running_phone(device):
     """Running phones (collateral) on RocketPay only support lock, unlock code, audio warning, location, and unregister."""
     return device.lock_provider == LockProvider.ROCKETPAY and device.device_state == DeviceScannerState.RUNNING
@@ -520,25 +578,20 @@ class DeviceViewSet(viewsets.ModelViewSet):
             except (ValueError, TypeError):
                 pass
 
-        # GPS Location telemetry
-        lat = request.data.get('latitude') or request.data.get('current_latitude') or request.query_params.get('latitude')
-        lng = request.data.get('longitude') or request.data.get('current_longitude') or request.query_params.get('longitude')
-        addr = request.data.get('address') or request.data.get('current_address') or request.query_params.get('address')
-        if lat and lng:
-            try:
-                device.current_latitude = float(lat)
-                device.current_longitude = float(lng)
-                device.current_address = addr
-                device.last_location_at = timezone.now()
-                update_fields.extend(['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
-                DeviceLocationLog.objects.create(
-                    device=device,
-                    latitude=float(lat),
-                    longitude=float(lng),
-                    address=addr
-                )
-            except (ValueError, TypeError):
-                pass
+        # GPS Location telemetry (supports flat or nested coords, any decimal precision, plus accuracy)
+        lat, lng, addr, acc = _extract_coords(request.data)
+        if lat is None or lng is None:
+            q_lat, q_lng, q_addr, q_acc = _extract_coords(request.query_params.dict())
+            if lat is None:
+                lat = q_lat
+            if lng is None:
+                lng = q_lng
+            if addr is None:
+                addr = q_addr
+            if acc is None:
+                acc = q_acc
+        if _save_device_location(device, lat, lng, addr=addr, accuracy_raw=acc, save_device=False):
+            update_fields.extend(['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
 
         # SIM Card telemetry
         for sim_f in ['sim_operator', 'sim_number', 'sim_serial', 'sim_operator_2', 'sim_number_2']:
@@ -1617,25 +1670,63 @@ class DeviceViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], url_path='refresh-location')
     def refresh_location(self, request, pk=None):
         """
-        Refresh Location Now (Missing API M10 & RP7): immediately requests live GPS sync from device agent or RocketPay GET_LOCATION FETCH.
+        Refresh Location Now (Missing API M10 & RP7):
+        Dispatches live GPS refresh to device agent / RocketPay / Partner MDM / Apple MDM,
+        and immediately records any returned coordinates into Device & DeviceLocationLog.
         """
         denied = self._block_customer(request)
         if denied:
             return denied
         device = self.get_object()
+        provider_res = None
         if device.lock_provider == LockProvider.ROCKETPAY:
-            RocketPayService.apply_control(device, control='GET_LOCATION', action='FETCH', user=request.user)
+            provider_res = RocketPayService.apply_control(device, control='GET_LOCATION', action='FETCH', user=request.user)
+            if not provider_res.get('success'):
+                return Response(
+                    {"error": provider_res.get('error') or "Failed to request location from RocketPay."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         elif device.lock_provider == LockProvider.PARTNER_MDM:
             from .services.partner_mdm_service import PartnerMDMService
-            PartnerMDMService.refresh_location(device, user=request.user)
-        elif device.lock_provider == LockProvider.APPLE_MDM or device.os_type == OSType.IOS:
-            from .services.apple_mdm import AppleMDMService
-            AppleMDMService.get_location(
-                device_reg_num=device.provider_device_id or device.serial_number or device.imei
-            )
+            provider_res = PartnerMDMService.refresh_location(device, user=request.user)
+            if provider_res.get('latitude') is None or provider_res.get('longitude') is None:
+                fallback_loc = PartnerMDMService.get_location(device)
+                if fallback_loc.get('success') and fallback_loc.get('latitude') is not None:
+                    provider_res = fallback_loc
 
-        self._create_command(device, CommandType.SYNC_LOCATION)
-        return Response({"message": f"Live GPS location refresh command dispatched to device {device.imei}."})
+        # _create_command dispatches AppleMDMService.send_command('SYNC_LOCATION') once for iOS
+        cmd = self._create_command(device, CommandType.SYNC_LOCATION)
+
+        updated = False
+        if isinstance(provider_res, dict):
+            lat, lng, addr, acc = _extract_coords(provider_res)
+            updated = _save_device_location(device, lat, lng, addr=addr, accuracy_raw=acc, save_device=True)
+            if updated:
+                cmd.status = CommandStatus.EXECUTED
+                cmd.executed_at = timezone.now()
+                cmd.save(update_fields=['status', 'executed_at'])
+
+        from .services.realtime_sync import publish_device_sync_event
+        publish_device_sync_event(device, event_type="LOCATION_REFRESH")
+
+        lat = float(device.current_latitude) if device.current_latitude is not None else None
+        lng = float(device.current_longitude) if device.current_longitude is not None else None
+        return Response({
+            "message": f"Live GPS location refresh command dispatched to device {device.imei}.",
+            "location_updated": updated,
+            "current_location": {
+                "latitude": lat,
+                "longitude": lng,
+                "address": device.current_address,
+                "last_location_at": device.last_location_at,
+            },
+            "latitude": lat,
+            "longitude": lng,
+            "address": device.current_address,
+            "last_location_at": device.last_location_at,
+            "maps_url": f"https://maps.google.com/?q={lat},{lng}" if lat is not None and lng is not None else None,
+            "is_available": bool(lat is not None and lng is not None),
+        })
 
     @action(detail=True, methods=['get'], url_path='location-history')
     def location_history(self, request, pk=None):
@@ -1653,25 +1744,47 @@ class DeviceViewSet(viewsets.ModelViewSet):
             "history": serializer.data
         })
 
-    @action(detail=True, methods=['get'], url_path='location')
+    @action(detail=True, methods=['get', 'post'], url_path='location')
     def device_location(self, request, pk=None):
         """
-        Returns the current live GPS coordinates of the device.
-        Endpoint: GET /api/devices/{id}/location/
+        GET  /api/devices/{id}/location/ : Returns current GPS (fetching from MDM provider if available).
+        POST /api/devices/{id}/location/ : Records reported GPS coordinates from device/app.
         """
         device = self.get_object()
-        # If partner MDM device and local coordinates are not yet recorded, fetch from partner MDM
-        if (device.current_latitude is None or device.current_longitude is None) and device.lock_provider == LockProvider.PARTNER_MDM:
-            try:
-                from .services.partner_mdm_service import PartnerMDMService
-                loc_res = PartnerMDMService.get_location(device)
-                if loc_res.get('success') and loc_res.get('latitude') is not None:
-                    device.current_latitude = loc_res.get('latitude')
-                    device.current_longitude = loc_res.get('longitude')
-                    device.last_location_at = timezone.now()
-                    device.save(update_fields=['current_latitude', 'current_longitude', 'last_location_at'])
-            except Exception as e:
-                logger.warning("Failed to fetch live location from partner MDM: %s", e)
+        if request.method == 'POST':
+            lat_raw, lng_raw, addr, acc = _extract_coords(request.data)
+            if not _save_device_location(device, lat_raw, lng_raw, addr=addr, accuracy_raw=acc, save_device=True):
+                return Response(
+                    {"detail": "Valid latitude (-90..90) and longitude (-180..180) are required."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            from .services.realtime_sync import publish_device_sync_event
+            publish_device_sync_event(device, event_type="LOCATION_UPDATE")
+        elif device.current_latitude is None or device.current_longitude is None:
+            if device.lock_provider == LockProvider.PARTNER_MDM:
+                try:
+                    from .services.partner_mdm_service import PartnerMDMService
+                    loc_res = PartnerMDMService.get_location(device)
+                    p_lat, p_lng, p_addr, p_acc = _extract_coords(loc_res)
+                    _save_device_location(device, p_lat, p_lng, addr=p_addr, accuracy_raw=p_acc, save_device=True)
+                except Exception as e:
+                    logger.warning("Failed to fetch live location from partner MDM: %s", e)
+            elif device.lock_provider == LockProvider.ROCKETPAY:
+                try:
+                    RocketPayService.sync_device_status(device)
+                    device.refresh_from_db()
+                except Exception as e:
+                    logger.warning("Failed to sync location from RocketPay: %s", e)
+            elif device.lock_provider == LockProvider.APPLE_MDM or device.os_type == OSType.IOS:
+                try:
+                    from .services.apple_mdm import AppleMDMService
+                    loc_res = AppleMDMService.get_location(
+                        device_reg_num=device.provider_device_id or device.serial_number or device.imei
+                    )
+                    a_lat, a_lng, a_addr, a_acc = _extract_coords(loc_res)
+                    _save_device_location(device, a_lat, a_lng, addr=a_addr, accuracy_raw=a_acc, save_device=True)
+                except Exception as e:
+                    logger.warning("Failed to fetch live location from Apple MDM: %s", e)
 
         lat = float(device.current_latitude) if device.current_latitude is not None else None
         lng = float(device.current_longitude) if device.current_longitude is not None else None
@@ -2861,21 +2974,19 @@ class DeviceHeartbeatView(APIView):
         if 'fcm_token' in serializer.validated_data and serializer.validated_data['fcm_token']:
             device.fcm_token = serializer.validated_data['fcm_token']
 
-        # Location recording
-        lat = serializer.validated_data.get('latitude')
-        lng = serializer.validated_data.get('longitude')
-        addr = serializer.validated_data.get('address')
-        if lat and lng:
-            device.current_latitude = lat
-            device.current_longitude = lng
-            device.current_address = addr
-            device.last_location_at = timezone.now()
-            DeviceLocationLog.objects.create(
-                device=device,
-                latitude=lat,
-                longitude=lng,
-                address=addr
-            )
+        # Location recording (supports full GPS precision + alias keys lat/lng/current_latitude/accuracy)
+        lat, lng, addr, acc = _extract_coords(serializer.validated_data)
+        if lat is None or lng is None:
+            r_lat, r_lng, r_addr, r_acc = _extract_coords(raw_data)
+            if lat is None:
+                lat = r_lat
+            if lng is None:
+                lng = r_lng
+            if addr is None:
+                addr = r_addr
+            if acc is None:
+                acc = r_acc
+        _save_device_location(device, lat, lng, addr=addr, accuracy_raw=acc, save_device=False)
 
         if 'synced_contacts' in serializer.validated_data:
             device.synced_contacts = serializer.validated_data['synced_contacts']

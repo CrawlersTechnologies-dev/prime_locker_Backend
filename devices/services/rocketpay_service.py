@@ -472,6 +472,36 @@ class RocketPayService:
             device.provider_status = "FAILED"
             device.provider_error = data.get('message') or data.get('error') or "RocketPay command failed"
             device.save(update_fields=['provider_status', 'provider_error', 'last_online_at', 'is_activated'])
+        elif event in ['location', 'device.location', 'key.location', 'get_location']:
+            device.save(update_fields=['last_online_at', 'is_activated'])
+
+        # Save location coordinates whenever present in RocketPay webhook payload
+        loc_block = data.get('location') if isinstance(data.get('location'), dict) else data
+        lat = loc_block.get('latitude') if loc_block.get('latitude') is not None else loc_block.get('lat')
+        lng = loc_block.get('longitude') if loc_block.get('longitude') is not None else (
+            loc_block.get('lng') if loc_block.get('lng') is not None else loc_block.get('long')
+        )
+        if lat is not None and lng is not None:
+            try:
+                from devices.models import DeviceLocationLog
+                lat_val = round(float(lat), 7)
+                lng_val = round(float(lng), 7)
+                addr = loc_block.get('address') or data.get('address')
+                device.current_latitude = lat_val
+                device.current_longitude = lng_val
+                if addr is not None:
+                    device.current_address = addr
+                device.last_location_at = timezone.now()
+                device.save(update_fields=['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
+                DeviceLocationLog.objects.create(
+                    device=device,
+                    latitude=lat_val,
+                    longitude=lng_val,
+                    accuracy=loc_block.get('accuracy'),
+                    address=addr,
+                )
+            except (ValueError, TypeError) as exc:
+                logger.warning("Failed saving RocketPay webhook location for %s: %s", device.imei, exc)
 
         return {"status": "processed", "device_id": device.id, "device_status": device.status}
 
@@ -577,9 +607,37 @@ class RocketPayService:
                     device.status = DeviceLockStatus.ACTIVE
                 device.provider_status = "UNLOCKED"
 
+        loc_block = v5_data.get('location') if isinstance(v5_data.get('location'), dict) else v5_data
+        v_lat = loc_block.get('latitude') if loc_block.get('latitude') is not None else loc_block.get('lat')
+        v_lng = loc_block.get('longitude') if loc_block.get('longitude') is not None else (
+            loc_block.get('lng') if loc_block.get('lng') is not None else loc_block.get('long')
+        )
+        extra_fields = []
+        if v_lat is not None and v_lng is not None:
+            try:
+                from devices.models import DeviceLocationLog
+                lat_val = round(float(v_lat), 7)
+                lng_val = round(float(v_lng), 7)
+                addr = loc_block.get('address') or v5_data.get('address')
+                device.current_latitude = lat_val
+                device.current_longitude = lng_val
+                if addr is not None:
+                    device.current_address = addr
+                device.last_location_at = timezone.now()
+                extra_fields.extend(['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
+                DeviceLocationLog.objects.create(
+                    device=device,
+                    latitude=lat_val,
+                    longitude=lng_val,
+                    accuracy=loc_block.get('accuracy'),
+                    address=addr,
+                )
+            except (ValueError, TypeError):
+                pass
+
         device.last_online_at = timezone.now()
         device.is_activated = True
-        device.save(update_fields=['status', 'provider_status', 'provider_error', 'last_online_at', 'is_activated'])
+        device.save(update_fields=['status', 'provider_status', 'provider_error', 'last_online_at', 'is_activated', *extra_fields])
         return {
             "success": True,
             "device_status": device.status,

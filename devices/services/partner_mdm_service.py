@@ -469,7 +469,18 @@ class PartnerMDMService:
             return {"success": True, "mode": "SIMULATION"}
 
         res = cls._call_api('POST', f"/v1/devices/{target_id}/location/refresh")
-        return {"success": res.get('success'), "data": res.get('data'), "error": res.get('error')}
+        data = res.get('data') or {}
+        lat = data.get('latitude') if data.get('latitude') is not None else data.get('lat')
+        lng = data.get('longitude') if data.get('longitude') is not None else (data.get('lng') if data.get('lng') is not None else data.get('long'))
+        return {
+            "success": res.get('success'),
+            "latitude": lat,
+            "longitude": lng,
+            "address": data.get('address'),
+            "accuracy": data.get('accuracy'),
+            "data": data,
+            "error": res.get('error'),
+        }
 
     @classmethod
     def get_location(cls, device):
@@ -487,7 +498,18 @@ class PartnerMDMService:
 
         res = cls._call_api('GET', f"/v1/devices/{target_id}/location")
         if res.get('success'):
-            return {"success": True, "data": res.get('data')}
+            data = res.get('data') or {}
+            lat = data.get('latitude') if data.get('latitude') is not None else data.get('lat')
+            lng = data.get('longitude') if data.get('longitude') is not None else (data.get('lng') if data.get('lng') is not None else data.get('long'))
+            return {
+                "success": True,
+                "available": lat is not None and lng is not None,
+                "latitude": lat,
+                "longitude": lng,
+                "address": data.get('address'),
+                "accuracy": data.get('accuracy'),
+                "data": data,
+            }
         return {"success": False, "error": res.get('error')}
 
     @classmethod
