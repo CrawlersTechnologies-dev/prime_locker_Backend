@@ -2,7 +2,7 @@ from datetime import timedelta
 from decimal import Decimal
 import io
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from openpyxl import load_workbook
 from rest_framework import status
@@ -118,6 +118,7 @@ class CashfreeCompleteManagementTests(TestCase):
         self.assertEqual(tl.status_code, status.HTTP_200_OK)
         self.assertGreaterEqual(len(tl.data['timeline']), 3)
 
+    @override_settings(CASHFREE_SIMULATION=True, CASHFREE_CONFIG={'APP_ID': '', 'SECRET_KEY': ''})
     def test_debit_initiate_reconcile_settlement_and_auto_unlock_sync(self):
         init_resp = self.admin_client.post('/api/emi/cashfree/debits/initiate/', {
             'contract_id': self.contract.id,

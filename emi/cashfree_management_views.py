@@ -329,22 +329,31 @@ class CashfreeDebitManagementView(APIView):
             if installment.status == InstallmentStatus.PAID:
                 return Response({"error": "Installment is already paid."}, status=status.HTTP_400_BAD_REQUEST)
 
-            cf_order_id = f"CF_DEB_{installment.id}_{uuid.uuid4().hex[:8].upper()}"
-            debit = EMIDebitTransaction.objects.create(
+            res = CashfreeService.raise_mandate_debit(
                 contract=contract,
                 installment=installment,
-                installment_number=installment.installment_number,
-                amount=installment.amount,
-                due_date=installment.due_date,
-                cf_order_id=cf_order_id,
-                mandate_id=contract.mandate_id,
-                transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
-                status=EMIDebitTransactionStatus.INITIATED,
-                raw_gateway_payload={"initiated_by": request.user.id, "mandate_id": contract.mandate_id},
+                amount=request.data.get('amount'),
+                remarks=request.data.get('remarks'),
+                schedule_date=request.data.get('schedule_date'),
+                user=request.user,
             )
+            if not res.get('success'):
+                err_code = res.get('status_code') or 400
+                http_status = status.HTTP_502_BAD_GATEWAY if err_code >= 500 else status.HTTP_400_BAD_REQUEST
+                payload_out = {"error": res.get('error', 'Failed to initiate EMI auto-debit.')}
+                if res.get('details') is not None:
+                    payload_out["details"] = res['details']
+                if res.get('debit') is not None:
+                    payload_out["debit"] = EMIDebitTransactionSerializer(res['debit']).data
+                return Response(payload_out, status=http_status)
+
+            debit = res['debit']
             return Response({
-                "message": "EMI auto-debit initiated.",
+                "message": res.get('message') or "EMI auto-debit initiated.",
                 "debit": EMIDebitTransactionSerializer(debit).data,
+                "cf_payment_id": res.get('cf_payment_id') or debit.cf_payment_id,
+                "payment_status": res.get('payment_status') or debit.status,
+                "simulation": bool(res.get('simulation')),
             }, status=status.HTTP_201_CREATED)
 
         # Reconcile an existing debit (Admin only)

@@ -32,7 +32,7 @@ class UserManager(BaseUserManager):
 class User(AbstractUser):
     role = models.CharField(max_length=50, choices=Role.choices, default=Role.CUSTOMER, db_index=True)
     parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='children')
-    mobile_number = models.CharField(max_length=15, unique=True, null=True, blank=True)
+    mobile_number = models.CharField(max_length=15, db_index=True, null=True, blank=True)
     alternate_mobile_number = models.CharField(max_length=15, null=True, blank=True)
     
     # Common Business & Address Fields

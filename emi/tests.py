@@ -535,6 +535,8 @@ class EMIBackendTests(TestCase):
             self.assertEqual(resp.status_code, 200)
             content = resp.content.decode('utf-8')
             self.assertIn('https://sdk.cashfree.com/js/v3/cashfree.js', content)
+            self.assertIn('subscriptionsCheckout', content)
+            self.assertIn('subsSessionId: sessionId', content)
             self.assertIn('sub_session_real_mock_123', content)
             self.assertIn('Open UPI AutoPay', content)
 
@@ -674,6 +676,202 @@ class EMIBackendTests(TestCase):
         ser = CustomerEMIContractSerializer(contract)
         self.assertEqual(ser.data['id'], self.contract.id)
         self.assertEqual(ser.data['paid_installments_count'], 1)
+
+    def test_complete_payment_flow_end_to_end(self):
+        """
+        Full Cashfree EMI payment lifecycle:
+        Mandate creation -> Checkout SDK v3 page -> Mandate activation webhook ->
+        Create Payment Order -> Signed Payment Webhook -> 98%/2% Wallet Split ->
+        Device Auto-Unlock -> Payment Receipt & Timeline.
+        """
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from unittest.mock import patch
+        from emi.models import EMIInstallment, InstallmentStatus, EMIDebitTransaction, EMIDebitTransactionStatus, RetailerWallet
+
+        self.device.status = DeviceLockStatus.LOCKED
+        self.device.save(update_fields=['status'])
+        self.contract.status = EMIContractStatus.LOCKED
+        self.contract.save(update_fields=['status'])
+
+        inst = EMIInstallment.objects.create(
+            contract=self.contract,
+            installment_number=1,
+            due_date=timezone.localdate() - timedelta(days=2),
+            amount=Decimal('1000.00'),
+            status=InstallmentStatus.OVERDUE,
+        )
+
+        secret = 'test_full_flow_sec'
+        ts = '1700000000'
+        def _sign(payload_obj):
+            raw = json.dumps(payload_obj).encode('utf-8')
+            sig = base64.b64encode(hmac.new(secret.encode('utf-8'), ts.encode('utf-8') + raw, hashlib.sha256).digest()).decode('utf-8')
+            return raw, sig
+
+        # 1. Create UPI AutoPay Mandate & render Cashfree JS v3 subscriptionsCheckout page
+        with patch('emi.services.cashfree_service.CashfreeService.is_simulation', return_value=False), \
+             patch('emi.services.cashfree_service.requests.post') as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.json.return_value = {
+                "subscription_id": f"sub_{self.contract.id}_flow01",
+                "cf_subscription_id": "14899990001",
+                "subscription_session_id": "sub_session_flow_01",
+                "subscription_status": "INITIALIZED",
+            }
+            mandate_resp = self.client.post(f'/api/emi-contracts/{self.contract.id}/create-mandate/', {'auth_mode': 'UPI'}, format='json')
+            self.assertEqual(mandate_resp.status_code, status.HTTP_201_CREATED, mandate_resp.data)
+            mandate_id = mandate_resp.data['mandate_id']
+
+        with override_settings(CASHFREE_CONFIG={'APP_ID': 'test_app', 'SECRET_KEY': secret, 'ENV': 'TEST', 'API_VERSION': '2023-08-01'}):
+            chk_resp = self.client.get(f'/api/emi/mandate/checkout/{mandate_id}/?session_id=sub_session_flow_01')
+            self.assertEqual(chk_resp.status_code, 200)
+            html = chk_resp.content.decode('utf-8')
+            self.assertIn('cashfree.subscriptionsCheckout', html)
+            self.assertIn('subsSessionId: sessionId', html)
+
+            # 2. Mandate activated via signed webhook
+            sub_body, sub_sig = _sign({
+                "type": "SUBSCRIPTION_STATUS_CHANGED",
+                "event_time": timezone.now().isoformat(),
+                "data": {
+                    "subscription_id": mandate_id,
+                    "subscription_status": "ACTIVE",
+                    "umrn": "UMRNFLOW123456",
+                },
+            })
+            sub_wh = self.client.post('/api/emi/webhook/cashfree/', data=sub_body, content_type='application/json',
+                                      HTTP_X_WEBHOOK_SIGNATURE=sub_sig, HTTP_X_WEBHOOK_TIMESTAMP=ts)
+            self.assertEqual(sub_wh.status_code, status.HTTP_200_OK)
+            self.contract.refresh_from_db()
+            self.assertEqual(self.contract.mandate_status, 'ACTIVE')
+            self.assertEqual(self.contract.mandate_umrn, 'UMRNFLOW123456')
+
+        # 3. Create Cashfree Payment Order for overdue installment
+        with override_settings(CASHFREE_CONFIG={'APP_ID': '', 'SECRET_KEY': ''}):
+            order_resp = self.client.post(f'/api/emi-installments/{inst.id}/create-payment-order/', {}, format='json')
+            self.assertEqual(order_resp.status_code, status.HTTP_200_OK)
+            order_id = order_resp.data['order_id']
+            self.assertTrue(order_resp.data.get('payment_session_id'))
+
+        # 4. Signed Cashfree Payment Success Webhook completes payment, splits 98/2, and unlocks device
+        pay_body, pay_sig = _sign({
+            "type": "PAYMENT_SUCCESS_WEBHOOK",
+            "event_time": timezone.now().isoformat(),
+            "data": {
+                "order": {"order_id": order_id, "order_amount": 1000.0, "order_currency": "INR"},
+                "payment": {"cf_payment_id": "cf_pay_flow_9911", "payment_status": "SUCCESS", "payment_amount": 1000.0},
+            },
+        })
+        with override_settings(CASHFREE_CONFIG={'APP_ID': 'test_app', 'SECRET_KEY': secret, 'ENV': 'TEST', 'API_VERSION': '2023-08-01'}), \
+             patch('devices.services.rocketpay_service.RocketPayService.unlock_device', return_value={'success': True}):
+            with self.captureOnCommitCallbacks(execute=True):
+                wh_resp = self.client.post('/api/emi/webhook/cashfree/', data=pay_body, content_type='application/json',
+                                           HTTP_X_WEBHOOK_SIGNATURE=pay_sig, HTTP_X_WEBHOOK_TIMESTAMP=ts)
+            self.assertEqual(wh_resp.status_code, status.HTTP_200_OK)
+
+        inst.refresh_from_db()
+        self.contract.refresh_from_db()
+        self.device.refresh_from_db()
+        wallet = RetailerWallet.objects.get(retailer=self.retailer)
+        tx = EMIDebitTransaction.objects.filter(installment=inst, status=EMIDebitTransactionStatus.SUCCESS).first()
+
+        self.assertEqual(inst.status, InstallmentStatus.PAID)
+        self.assertEqual(inst.paid_amount, Decimal('1000.00'))
+        self.assertEqual(inst.admin_commission, Decimal('20.00'))
+        self.assertEqual(inst.retailer_share, Decimal('980.00'))
+        self.assertEqual(wallet.balance, Decimal('980.00'))
+        self.assertEqual(self.contract.status, EMIContractStatus.COMPLETED)
+        self.assertEqual(self.device.status, DeviceLockStatus.ACTIVE)
+        self.assertIsNotNone(tx)
+        self.assertEqual(tx.cf_payment_id, 'cf_pay_flow_9911')
+
+        # 5. Receipt & Contract Timeline endpoints reflect the completed payment
+        receipt_resp = self.client.get(f'/api/payments/{inst.id}/')
+        self.assertEqual(receipt_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(receipt_resp.data['transaction_ref'], 'cf_pay_flow_9911')
+        timeline_resp = self.client.get(f'/api/emi/cashfree/contracts/{self.contract.id}/timeline/')
+        self.assertEqual(timeline_resp.status_code, status.HTTP_200_OK)
+
+    def test_autopay_recurring_charge_trigger_webhook_and_command(self):
+        """Tests POST /pg/subscriptions/pay via trigger-autopay, debits/initiate/, webhook settlement, and run_autopay_debits."""
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from io import StringIO
+        from unittest.mock import patch
+        from django.core.management import call_command
+        from emi.models import EMIInstallment, InstallmentStatus, EMIDebitTransaction, EMIDebitTransactionStatus
+
+        inst = EMIInstallment.objects.create(
+            contract=self.contract,
+            installment_number=1,
+            due_date=timezone.localdate(),
+            amount=Decimal('1500.00'),
+            status=InstallmentStatus.DUE,
+        )
+
+        # Reject AutoPay trigger before mandate is ACTIVE
+        no_mandate = self.client.post(f'/api/emi-contracts/{self.contract.id}/trigger-autopay/', {}, format='json')
+        self.assertEqual(no_mandate.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.contract.mandate_id = f'sub_{self.contract.id}_autopay01'
+        self.contract.mandate_status = 'ACTIVE'
+        self.contract.save(update_fields=['mandate_id', 'mandate_status'])
+
+        secret = 'test_autopay_sec'
+        ts = '1700000100'
+        with override_settings(CASHFREE_SIMULATION=False, CASHFREE_CONFIG={'APP_ID': 'app1', 'SECRET_KEY': secret, 'ENV': 'TEST', 'API_VERSION': '2023-08-01'}), \
+             patch('emi.services.cashfree_service.requests.post') as mock_post:
+            mock_post.return_value.status_code = 200
+            mock_post.return_value.headers = {'content-type': 'application/json'}
+            mock_post.return_value.json.return_value = {
+                'cf_payment_id': 'CF_SUB_PAY_777',
+                'payment_id': f'CF_DEB_{inst.id}_AUTO1',
+                'subscription_id': self.contract.mandate_id,
+                'payment_amount': 1500.0,
+                'payment_status': 'PENDING',
+            }
+
+            trig_resp = self.client.post(f'/api/emi-contracts/{self.contract.id}/trigger-autopay/', {
+                'installment_id': inst.id,
+            }, format='json')
+            self.assertEqual(trig_resp.status_code, status.HTTP_201_CREATED, trig_resp.data)
+            self.assertEqual(trig_resp.data['cf_payment_id'], 'CF_SUB_PAY_777')
+            called_url = mock_post.call_args[0][0]
+            self.assertTrue(called_url.endswith('/subscriptions/pay'))
+            self.assertEqual(mock_post.call_args[1]['json']['subscription_id'], self.contract.mandate_id)
+
+            # run_autopay_debits skips inst since it already has an active attempt today
+            out = StringIO()
+            call_command('run_autopay_debits', stdout=out)
+            self.assertIn('skipped=1', out.getvalue())
+
+            # Signed SUBSCRIPTION_PAYMENT_SUCCESS webhook settles matched debit & marks installment PAID
+            wh_payload = {
+                'type': 'SUBSCRIPTION_PAYMENT_SUCCESS',
+                'data': {
+                    'subscription_details': {'subscription_id': self.contract.mandate_id},
+                    'payment_details': {
+                        'cf_payment_id': 'CF_SUB_PAY_777',
+                        'payment_id': f'CF_DEB_{inst.id}_AUTO1',
+                        'payment_amount': 1500.0,
+                    },
+                },
+            }
+            raw = json.dumps(wh_payload).encode('utf-8')
+            sig = base64.b64encode(hmac.new(secret.encode('utf-8'), ts.encode('utf-8') + raw, hashlib.sha256).digest()).decode('utf-8')
+            wh_resp = self.client.post('/api/emi/webhook/cashfree/', data=raw, content_type='application/json',
+                                       HTTP_X_WEBHOOK_SIGNATURE=sig, HTTP_X_WEBHOOK_TIMESTAMP=ts)
+            self.assertEqual(wh_resp.status_code, status.HTTP_200_OK)
+
+        inst.refresh_from_db()
+        tx = EMIDebitTransaction.objects.get(cf_payment_id='CF_SUB_PAY_777')
+        self.assertEqual(inst.status, InstallmentStatus.PAID)
+        self.assertEqual(tx.status, EMIDebitTransactionStatus.SUCCESS)
 
 
 @override_settings(

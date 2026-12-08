@@ -407,19 +407,45 @@
 
       try {
         var cashfree = Cashfree({ mode: mode });
-        var checkoutTriggered = false;
+        var checkoutInFlight = false;
+
+        function clearError() {
+          if (errorBox) errorBox.style.display = 'none';
+          if (loadingBox) loadingBox.style.display = 'flex';
+        }
 
         function triggerCheckout() {
-          if (checkoutTriggered) return;
+          if (checkoutInFlight) return;
+          if (typeof cashfree.subscriptionsCheckout !== 'function') {
+            showError("Cashfree subscriptions checkout is unavailable in this SDK build. Please update or reload.");
+            return;
+          }
+          checkoutInFlight = true;
+          clearError();
           try {
-            checkoutTriggered = true;
-            cashfree.checkout({
-              subscriptionSessionId: sessionId,
-              redirectTarget: "_self"
-            });
+            Promise.resolve(
+              cashfree.subscriptionsCheckout({
+                subsSessionId: sessionId,
+                redirectTarget: "_self"
+              })
+            )
+              .then(function(result) {
+                checkoutInFlight = false;
+                if (result && result.error) {
+                  showError(result.error.message || "Unable to open Cashfree UPI AutoPay.");
+                } else if (!result || !result.redirect) {
+                  if (loadingBox) loadingBox.style.display = 'none';
+                }
+              })
+              .catch(function(err) {
+                checkoutInFlight = false;
+                console.error("Cashfree subscriptionsCheckout error:", err);
+                var msg = (err && (err.message || (err.error && err.error.message))) || String(err);
+                showError("Failed to launch checkout: " + msg);
+              });
           } catch (err) {
-            checkoutTriggered = false;
-            console.error("Cashfree checkout error:", err);
+            checkoutInFlight = false;
+            console.error("Cashfree subscriptionsCheckout exception:", err);
             showError("Failed to launch checkout: " + (err.message || err));
           }
         }
@@ -427,12 +453,11 @@
         if (launchBtn) {
           launchBtn.addEventListener('click', function(e) {
             e.preventDefault();
-            checkoutTriggered = false;
             triggerCheckout();
           });
         }
 
-        // Auto trigger checkout after 500ms
+        // Auto trigger subscription checkout after 500ms
         setTimeout(triggerCheckout, 500);
 
       } catch (err) {

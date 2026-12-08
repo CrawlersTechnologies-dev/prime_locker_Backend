@@ -288,7 +288,8 @@ class KeyTransactionGroupedCountTests(TestCase):
         allocated_batch = results[0]
         self.assertEqual(allocated_batch['action'], 'ALLOCATED')
         self.assertEqual(allocated_batch['quantity'], 5)
-        self.assertIn('(+4 more)', allocated_batch['key_string'])
+        self.assertEqual(allocated_batch['key_string'], '5 Keys')
+        self.assertNotIn('+', allocated_batch['key_string'])
         self.assertEqual(len(allocated_batch['keys']), 5)
         self.assertEqual(allocated_batch['to_user'], self.distributor.id)
 
@@ -296,7 +297,8 @@ class KeyTransactionGroupedCountTests(TestCase):
         generated_batch = results[1]
         self.assertEqual(generated_batch['action'], 'GENERATED')
         self.assertEqual(generated_batch['quantity'], 10)
-        self.assertIn('(+9 more)', generated_batch['key_string'])
+        self.assertEqual(generated_batch['key_string'], '10 Keys')
+        self.assertNotIn('+', generated_batch['key_string'])
         self.assertEqual(len(generated_batch['keys']), 10)
 
         # 4. Query detailed/raw view (should return individual 15 rows)

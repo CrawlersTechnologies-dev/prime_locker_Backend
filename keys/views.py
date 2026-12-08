@@ -932,7 +932,7 @@ class KeyViewSet(viewsets.GenericViewSet, viewsets.mixins.ListModelMixin, viewse
             item["keys_count"] = qty
             item["display_count"] = str(qty)
             if qty > 1:
-                item["key_string"] = f"{qty} Keys ({first} (+{qty - 1} more))"
+                item["key_string"] = f"{qty} Keys"
                 item["display_key"] = f"{qty} Keys"
                 item["batch_summary"] = f"{qty} Keys"
             else:

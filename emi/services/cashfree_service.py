@@ -78,10 +78,10 @@ class CashfreeService:
         order_id = f"cf_inst_{installment.id}_{uuid.uuid4().hex[:8]}"
 
         customer_name = f"{customer.first_name} {customer.last_name}".strip() or customer.username
-        customer_phone = str(customer.mobile_number or "+919999999999")
-        if not customer_phone.startswith('+'):
-            customer_phone = f"+91{customer_phone[-10:]}"
-        customer_email = customer.email or f"{customer.mobile_number}@customer.primelocker.com"
+        raw_phone = str(customer.mobile_number or "9999999999")
+        phone_10 = ''.join(ch for ch in raw_phone if ch.isdigit())[-10:] or '9999999999'
+        customer_phone = f"+91{phone_10}"
+        customer_email = customer.email or f"{phone_10}@customer.primelocker.com"
 
         # Simulation Mode fallback if credentials not configured
         if cls.is_simulation():
@@ -135,7 +135,7 @@ class CashfreeService:
                 "customer_id": f"cust_{customer.id}",
                 "customer_name": customer_name,
                 "customer_email": customer_email,
-                "customer_phone": customer_phone[-10:]
+                "customer_phone": phone_10
             },
             "order_meta": {
                 "return_url": return_url or "https://primelocker.pro/payment-status?order_id={order_id}"
@@ -285,10 +285,14 @@ class CashfreeService:
         - Dispatches WhatsApp receipt & in-app notification
         """
         contract = installment.contract
-        from emi.models import InstallmentStatus, EMIContractStatus, PaymentMode, EMIDebitTransaction, EMIDebitTransactionStatus
+        from emi.models import EMIInstallment, InstallmentStatus, EMIContractStatus, PaymentMode, EMIDebitTransaction, EMIDebitTransactionStatus
         from accounts.models import AuditLog
 
         with transaction.atomic():
+            installment = EMIInstallment.objects.select_for_update().get(pk=installment.pk)
+            if installment.status == InstallmentStatus.PAID:
+                return True
+            contract = installment.contract
             now = timezone.now()
             installment.paid_amount = Decimal(str(amount))
             installment.status = InstallmentStatus.PAID
@@ -436,8 +440,12 @@ class CashfreeService:
                         publish_device_sync_event(
                             dev,
                             event_type='DEVICE_UNLOCKED',
-                            actor=u,
-                            extra={'unlock_method': 'EMI Auto-Unlock', 'unlock_status': 'SUCCESS', 'payment_id': payment_id},
+                            extra={
+                                'unlock_method': 'EMI Auto-Unlock',
+                                'unlock_status': 'SUCCESS',
+                                'payment_id': payment_id,
+                                'actor_username': u.username if u else None,
+                            },
                         )
                         r = User.objects.filter(id=ret_id).first()
                         c = User.objects.filter(id=cust_id).first()
@@ -946,3 +954,162 @@ class CashfreeService:
             return {"success": False, "status_code": resp.status_code, "error": resp.text}
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    @classmethod
+    def raise_mandate_debit(
+        cls,
+        contract,
+        installment,
+        amount=None,
+        payment_id=None,
+        remarks=None,
+        schedule_date=None,
+        user=None,
+    ):
+        """
+        Triggers a recurring Cashfree Subscription charge (POST /pg/subscriptions/pay)
+        against an ACTIVE UPI AutoPay / eNACH mandate.
+        """
+        from emi.models import EMIDebitTransaction, EMIDebitTransactionStatus, InstallmentStatus
+
+        if installment.status == InstallmentStatus.PAID:
+            return {"success": False, "error": "Installment is already paid.", "status_code": 400}
+
+        if not contract.mandate_id:
+            return {"success": False, "error": "No Cashfree mandate registered for this contract.", "status_code": 400}
+
+        if str(contract.mandate_status or '').upper() != 'ACTIVE':
+            return {
+                "success": False,
+                "error": f"Mandate is not active (current status: {contract.mandate_status}).",
+                "status_code": 400,
+            }
+
+        debit_amount = Decimal(str(amount if amount is not None else installment.total_due))
+        if debit_amount <= Decimal('0.00'):
+            return {"success": False, "error": "Debit amount must be greater than zero.", "status_code": 400}
+
+        payment_ref = payment_id or f"CF_DEB_{installment.id}_{uuid.uuid4().hex[:8].upper()}"
+        note_text = remarks or f"EMI #{installment.installment_number} AutoPay debit for contract #{contract.id}"
+
+        if cls.is_simulation() or str(contract.mandate_id).startswith(('sub_sim_', 'ret_sub_sim_')):
+            debit = EMIDebitTransaction.objects.create(
+                contract=contract,
+                installment=installment,
+                installment_number=installment.installment_number,
+                amount=debit_amount,
+                due_date=installment.due_date,
+                cf_order_id=payment_ref,
+                mandate_id=contract.mandate_id,
+                transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                status=EMIDebitTransactionStatus.INITIATED,
+                raw_gateway_payload={
+                    "mode": "SIMULATION",
+                    "subscription_id": contract.mandate_id,
+                    "payment_id": payment_ref,
+                    "initiated_by": user.id if user else None,
+                },
+            )
+            return {
+                "success": True,
+                "simulation": True,
+                "debit": debit,
+                "payment_id": payment_ref,
+                "cf_payment_id": "",
+                "payment_status": "INITIATED",
+                "message": "EMI auto-debit initiated in Cashfree simulation mode.",
+            }
+
+        config = cls.get_config()
+        url = f"{config['BASE_URL']}/subscriptions/pay"
+        headers = {
+            "x-client-id": config['APP_ID'],
+            "x-client-secret": config['SECRET_KEY'],
+            "x-api-version": config['API_VERSION'],
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "subscription_id": contract.mandate_id,
+            "payment_id": payment_ref,
+            "payment_amount": float(debit_amount),
+            "payment_currency": "INR",
+            "payment_type": "CHARGE",
+            "payment_remarks": str(note_text)[:200],
+        }
+        if schedule_date:
+            payload["payment_schedule_date"] = str(schedule_date)
+
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=15)
+            data = resp.json() if 'application/json' in resp.headers.get('content-type', '') else {"raw": resp.text}
+            if resp.status_code not in (200, 201):
+                err_msg = (data.get('message') if isinstance(data, dict) else None) or f"Cashfree subscription charge failed ({resp.status_code})"
+                logger.error("Cashfree AutoPay charge failed (%s): %s", resp.status_code, data)
+                return {
+                    "success": False,
+                    "error": err_msg,
+                    "status_code": resp.status_code,
+                    "details": data,
+                }
+
+            cf_payment_id = str(data.get('cf_payment_id') or '')
+            gw_status = str(data.get('payment_status') or 'INITIATED').upper()
+            tx_status = (
+                EMIDebitTransactionStatus.PROCESSING if gw_status == 'PENDING'
+                else EMIDebitTransactionStatus.INITIATED
+            )
+            debit = EMIDebitTransaction.objects.create(
+                contract=contract,
+                installment=installment,
+                installment_number=installment.installment_number,
+                amount=debit_amount,
+                due_date=installment.due_date,
+                cf_order_id=str(data.get('payment_id') or payment_ref),
+                cf_payment_id=cf_payment_id or None,
+                mandate_id=contract.mandate_id,
+                transaction_ref=f"TXN-DEB-{uuid.uuid4().hex[:10].upper()}",
+                status=tx_status,
+                raw_gateway_payload=data,
+            )
+
+            if gw_status in ('SUCCESS', 'PAID'):
+                cls.mark_installment_paid(
+                    installment=installment,
+                    amount=debit_amount,
+                    payment_id=cf_payment_id or payment_ref,
+                    notes=f"Cashfree AutoPay Debit ({cf_payment_id or payment_ref})",
+                    user=user,
+                )
+                debit.refresh_from_db()
+            elif gw_status in ('FAILED', 'CANCELLED', 'REJECTED'):
+                fail_msg = data.get('payment_message') or 'Cashfree subscription charge failed.'
+                cls.mark_debit_failed(
+                    contract=contract,
+                    installment=installment,
+                    order_id=debit.cf_order_id,
+                    payment_id=cf_payment_id,
+                    failure_reason=fail_msg,
+                    raw_payload=data,
+                )
+                debit.refresh_from_db()
+                return {
+                    "success": False,
+                    "error": fail_msg,
+                    "status_code": 400,
+                    "debit": debit,
+                    "details": data,
+                }
+
+            return {
+                "success": True,
+                "simulation": False,
+                "debit": debit,
+                "payment_id": debit.cf_order_id,
+                "cf_payment_id": cf_payment_id,
+                "payment_status": gw_status,
+                "data": data,
+                "message": f"EMI auto-debit submitted to Cashfree (status: {gw_status}).",
+            }
+        except requests.RequestException as exc:
+            logger.error("Cashfree AutoPay connection error: %s", exc)
+            return {"success": False, "error": f"Cashfree connection error: {exc}", "status_code": 502}

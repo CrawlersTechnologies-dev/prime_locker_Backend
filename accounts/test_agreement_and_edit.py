@@ -149,3 +149,77 @@ class CustomerAgreementAndAdminEditTests(TestCase):
         # Staff Operations can also edit
         ops_resp = self.ops_client.patch(f'/api/customers/{cust.id}/', {'alternate_mobile_number': '+919700000077'}, format='json')
         self.assertEqual(ops_resp.status_code, status.HTTP_200_OK)
+
+    def test_multiple_customers_can_share_same_mobile_number_option_a(self):
+        from accounts.views import _find_user_by_identifier
+        shared_mobile = '+919600000004'  # Also happens to match self.retailer.mobile_number
+
+        DeviceKey.objects.create(
+            key_string='AND-DUP-0001', device_type='ANDROID', status=KeyStatus.AVAILABLE, current_owner=self.retailer
+        )
+        DeviceKey.objects.create(
+            key_string='AND-DUP-0002', device_type='ANDROID', status=KeyStatus.AVAILABLE, current_owner=self.retailer
+        )
+
+        with patch('devices.services.partner_mdm_service.PartnerMDMService.enroll_device', return_value={
+            'success': True, 'provider_device_id': 'PM-DUP-1', 'provider_status': 'ENROLLED', 'qr_code_url': '', 'qr_codes': {},
+        }):
+            r1 = self.ret_client.post('/api/customers/enroll/', {
+                'full_name': 'First Shared Customer',
+                'mobile_number': shared_mobile,
+                'imei': '864546484980001',
+                'os_type': 'ANDROID',
+                'lock_provider': 'PARTNER_MDM',
+            }, format='json')
+            r2 = self.ret_client.post('/api/customers/enroll/', {
+                'full_name': 'Second Shared Customer',
+                'mobile_number': shared_mobile,
+                'imei': '864546484980002',
+                'os_type': 'ANDROID',
+                'lock_provider': 'PARTNER_MDM',
+            }, format='json')
+
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED, r1.data)
+        self.assertEqual(r2.status_code, status.HTTP_201_CREATED, r2.data)
+        c1_id = r1.data['customer']['id']
+        c2_id = r2.data['customer']['id']
+        self.assertNotEqual(c1_id, c2_id)
+        self.assertNotEqual(c1_id, self.retailer.id)
+        self.assertNotEqual(c2_id, self.retailer.id)
+
+        # POST /api/customers/ also creates another Customer with the same mobile_number
+        c3_resp = self.ret_client.post('/api/customers/', {
+            'full_name': 'Third Direct Customer',
+            'mobile_number': shared_mobile,
+        }, format='json')
+        self.assertEqual(c3_resp.status_code, status.HTTP_201_CREATED, c3_resp.data)
+        self.assertNotIn(c3_resp.data['id'], (c1_id, c2_id, self.retailer.id))
+
+        # Admin edit can also set an existing customer's mobile_number to a shared number
+        edit_resp = self.admin_client.patch(f"/api/customers/{c3_resp.data['id']}/admin-edit/", {
+            'mobile_number': '+919555555555',
+        }, format='json')
+        self.assertEqual(edit_resp.status_code, status.HTTP_200_OK, edit_resp.data)
+        edit_back = self.admin_client.patch(f"/api/customers/{c3_resp.data['id']}/admin-edit/", {
+            'mobile_number': shared_mobile,
+        }, format='json')
+        self.assertEqual(edit_back.status_code, status.HTTP_200_OK, edit_back.data)
+
+        # Partners/Retailers/Staff still enforce uniqueness against other non-CUSTOMER accounts
+        dup_ret = self.admin_client.post('/api/retailers/', {
+            'full_name': 'Dup Retailer',
+            'email': 'dupret@test.com',
+            'mobile_number': shared_mobile,
+            'business_name': 'Dup Store',
+            'state': 'Karnataka',
+            'city': 'Hubli',
+            'pincode': '580020',
+            'address': 'MG Road',
+            'password': 'Password@123',
+            'confirm_password': 'Password@123',
+        }, format='json')
+        self.assertEqual(dup_ret.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Identifier lookup prioritizes the Retailer over Customer records sharing the mobile number
+        resolved = _find_user_by_identifier(shared_mobile)
+        self.assertEqual(resolved.id, self.retailer.id)

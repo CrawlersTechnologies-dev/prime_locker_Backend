@@ -30,6 +30,7 @@ from .serializers import (
     MPINVerifyOTPSerializer,
     build_auth_user_payload,
     build_login_response_data,
+    build_unique_customer_username,
     AuditLogSerializer,
     build_retailer_bank_mandate_summary,
     RetailerBankAccountSubmitSerializer,
@@ -1612,8 +1613,6 @@ class CustomerViewSet(BaseRoleViewSet):
             new_mob = str(payload.get('mobile_number')).strip()
             if not new_mob:
                 return Response({"detail": "Customer mobile number cannot be empty."}, status=status.HTTP_400_BAD_REQUEST)
-            if User.objects.filter(mobile_number=new_mob).exclude(pk=customer.pk).exists():
-                return Response({"detail": "Another user with this mobile number already exists."}, status=status.HTTP_400_BAD_REQUEST)
             allowed_fields['mobile_number'] = new_mob
 
         if 'alternate_mobile_number' in payload:
@@ -1697,8 +1696,11 @@ class CustomerViewSet(BaseRoleViewSet):
         first_name = name_parts[0]
         last_name = name_parts[1] if len(name_parts) > 1 else ''
 
-        email = data.get('email', '').strip() or f"{mobile_number}@customer.primelocker.com"
-        password = data.get('password') or f"PL@{mobile_number[-4:]}"
+        username, email = build_unique_customer_username(
+            email=data.get('email', ''),
+            mobile_number=mobile_number,
+        )
+        password = data.get('password') or (f"PL@{mobile_number[-4:]}" if len(mobile_number) >= 4 else "PL@1234")
 
         # 2. Device & Loan Details
         from devices.models import Device, DeviceCategory, OSType, DeviceScannerState, DeviceLockStatus, LockProvider
@@ -1851,27 +1853,25 @@ class CustomerViewSet(BaseRoleViewSet):
 
         # Item 9: Enrolment Order - save device first in atomic transaction, then enrol with MDM, roll back if fails
         with transaction.atomic():
-            # Check/Create Customer
-            customer = User.objects.filter(mobile_number=mobile_number).first()
-            if not customer:
-                customer = User.objects.create(
-                    username=email,
-                    email=email,
-                    first_name=first_name,
-                    last_name=last_name,
-                    mobile_number=mobile_number,
-                    alternate_mobile_number=data.get('alternate_mobile_number', ''),
-                    address=data.get('address', ''),
-                    city=data.get('city', ''),
-                    state=data.get('state', ''),
-                    pincode=data.get('pincode', ''),
-                    role='CUSTOMER',
-                    parent=user,
-                    is_active=True
-                )
-                customer.set_password(password)
-                customer.customer_code = f"PR-{customer.id:04d}"
-                customer.save(update_fields=['customer_code'])
+            # Option A: Always create a fresh Customer record per enrollment (duplicate customer mobile_number allowed)
+            customer = User.objects.create(
+                username=username,
+                email=email,
+                first_name=first_name,
+                last_name=last_name,
+                mobile_number=mobile_number,
+                alternate_mobile_number=data.get('alternate_mobile_number', ''),
+                address=data.get('address', ''),
+                city=data.get('city', ''),
+                state=data.get('state', ''),
+                pincode=data.get('pincode', ''),
+                role='CUSTOMER',
+                parent=user,
+                is_active=True
+            )
+            customer.set_password(password)
+            customer.customer_code = f"PR-{customer.id:04d}"
+            customer.save(update_fields=['customer_code'])
 
             # Handle files (photo, signature - multipart or base64)
             if 'customer_photo' in request.FILES:
@@ -2528,26 +2528,52 @@ class CustomerViewSet(BaseRoleViewSet):
         """Alias for edit-photo endpoint."""
         return self.edit_photo(request, pk)
 
-def _find_user_by_identifier(identifier):
-    """Resolve a user by username, email, or normalized mobile number."""
+def _normalize_indian_mobile_candidates(raw):
+    """Return canonical Indian mobile variants only when raw is a valid 10-digit (or 0/91/+91-prefixed) phone."""
+    import re
+    cleaned = str(raw or '').strip()
+    if not cleaned or not re.fullmatch(r'[\d\s+\-()]+', cleaned):
+        return []
+    digits = ''.join(ch for ch in cleaned if ch.isdigit())
+    if len(digits) == 10:
+        last10 = digits
+    elif len(digits) == 11 and digits.startswith('0'):
+        last10 = digits[1:]
+    elif len(digits) == 12 and digits.startswith('91'):
+        last10 = digits[2:]
+    else:
+        return []
+    return [
+        last10,
+        f'+91{last10}',
+        f'91{last10}',
+        f'0{last10}',
+        f'+91 {last10}',
+        f'+91 {last10[:5]} {last10[5:]}',
+    ]
+
+
+def _find_user_by_identifier(identifier, include_customer=True):
+    """Resolve a user by username, email, or normalized mobile number (preferring non-CUSTOMER roles on shared numbers)."""
     raw = (identifier or '').strip()
     if not raw:
         return None
+    base_qs = User.objects.all() if include_customer else User.objects.exclude(role='CUSTOMER')
+    non_customer_first = models.Case(
+        models.When(role='CUSTOMER', then=1),
+        default=0,
+        output_field=models.IntegerField(),
+    )
     user = (
-        User.objects.filter(username__iexact=raw).first()
-        or User.objects.filter(email__iexact=raw).first()
-        or User.objects.filter(mobile_number=raw).first()
+        base_qs.filter(username__iexact=raw).first()
+        or base_qs.filter(email__iexact=raw).first()
+        or base_qs.filter(mobile_number=raw).order_by(non_customer_first, '-is_active', '-date_joined').first()
     )
     if user:
         return user
-    digits = ''.join(ch for ch in raw if ch.isdigit())
-    if len(digits) >= 10:
-        last10 = digits[-10:]
-        candidates = [last10, f'+91{last10}', f'91{last10}', f'0{last10}']
-        return (
-            User.objects.filter(mobile_number__in=candidates).first()
-            or User.objects.filter(mobile_number__endswith=last10).first()
-        )
+    candidates = _normalize_indian_mobile_candidates(raw)
+    if candidates:
+        return base_qs.filter(mobile_number__in=candidates).order_by(non_customer_first, '-is_active', '-date_joined').first()
     return None
 
 
@@ -2658,8 +2684,8 @@ def _issue_and_send_otp(user, purpose, cooldown_seconds=60):
     return otp_record, cooldown_seconds
 
 
-def _verify_user_otp(identifier, otp_code, purpose):
-    user = _find_user_by_identifier(identifier)
+def _verify_user_otp(identifier, otp_code, purpose, include_customer=True):
+    user = _find_user_by_identifier(identifier, include_customer=include_customer)
     if not user:
         return None, None
     otp_record = PasswordResetOTP.objects.filter(
@@ -2673,12 +2699,26 @@ def _verify_user_otp(identifier, otp_code, purpose):
     return user, None
 
 
-def _handle_otp_request(serializer_cls, request, purpose, strict_user_check=True):
+def _account_blocked_response(user, retailer_only=True):
+    if retailer_only and getattr(user, 'role', None) != Role.RETAILER:
+        return Response(
+            {"error": "OTP login and self-service OTP reset are available for Retailer accounts only."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    if not user.is_active or getattr(user, 'approval_step', 'ACTIVE') == 'SUSPENDED':
+        return Response(
+            {"error": "This account is inactive or suspended. Please contact support."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
+
+
+def _handle_otp_request(serializer_cls, request, purpose, strict_user_check=True, include_customer=False):
     serializer = serializer_cls(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     identifier = serializer.validated_data['identifier']
-    user = _find_user_by_identifier(identifier)
+    user = _find_user_by_identifier(identifier, include_customer=include_customer)
 
     if not user:
         if strict_user_check:
@@ -2691,10 +2731,14 @@ def _handle_otp_request(serializer_cls, request, purpose, strict_user_check=True
             status=status.HTTP_200_OK,
         )
 
-    if not user.is_active:
+    blocked = _account_blocked_response(user)
+    if blocked:
+        return blocked
+
+    if not (user.mobile_number and str(user.mobile_number).strip()):
         return Response(
-            {"error": "This account is inactive. Please contact support."},
-            status=status.HTTP_403_FORBIDDEN
+            {"error": "No registered mobile number is linked to this account."},
+            status=status.HTTP_400_BAD_REQUEST,
         )
 
     otp_record, cooldown_or_remaining = _issue_and_send_otp(user, purpose)
@@ -2712,7 +2756,7 @@ def _handle_otp_request(serializer_cls, request, purpose, strict_user_check=True
             "success": True,
             "message": "OTP sent successfully to registered mobile number.",
             "resend_countdown_seconds": cooldown_or_remaining,
-            "mobile_number": user.mobile_number or identifier,
+            "mobile_number": user.mobile_number,
         },
         status=status.HTTP_200_OK,
     )
@@ -2734,7 +2778,15 @@ class PasswordResetVerifyOTPView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         identifier = serializer.validated_data['identifier']
         otp_code = serializer.validated_data['otp']
-        _, otp_record = _verify_user_otp(identifier, otp_code, 'PASSWORD_RESET')
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'PASSWORD_RESET', include_customer=False)
+        if not user:
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        blocked = _account_blocked_response(user)
+        if blocked:
+            return blocked
         if not otp_record:
             return Response({"error": "Invalid or expired OTP"}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
@@ -2754,14 +2806,20 @@ class PasswordResetConfirmView(APIView):
         otp_code = serializer.validated_data['otp']
         new_password = serializer.validated_data['new_password']
 
-        user, otp_record = _verify_user_otp(identifier, otp_code, 'PASSWORD_RESET')
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'PASSWORD_RESET', include_customer=False)
         if not user:
-            return Response({"error": "Invalid details"}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {"error": "No registered account found with this mobile number."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        blocked = _account_blocked_response(user)
+        if blocked:
+            return blocked
         if not otp_record:
             return Response({"error": "Invalid or expired OTP"}, status=status.HTTP_400_BAD_REQUEST)
 
         user.set_password(new_password)
-        user.save()
+        user.save(update_fields=['password'])
         otp_record.is_used = True
         otp_record.save(update_fields=['is_used'])
 
@@ -2810,11 +2868,11 @@ class MPINLoginView(APIView):
         mpin = serializer.validated_data['mpin']
         keep_me_signed_in = serializer.validated_data.get('keep_me_signed_in', True)
 
-        user = _find_user_by_identifier(identifier)
+        user = _find_user_by_identifier(identifier, include_customer=False)
         if not user:
             return Response({"error": "Invalid mobile number or MPIN."}, status=status.HTTP_401_UNAUTHORIZED)
-        if not user.is_active:
-            return Response({"error": "This account is inactive."}, status=status.HTTP_401_UNAUTHORIZED)
+        if not user.is_active or getattr(user, 'approval_step', 'ACTIVE') == 'SUSPENDED':
+            return Response({"error": "This account is inactive or suspended."}, status=status.HTTP_401_UNAUTHORIZED)
         if not user.has_mpin:
             return Response(
                 {
@@ -2860,14 +2918,15 @@ class MPINVerifyOTPView(APIView):
         identifier = serializer.validated_data['identifier']
         otp_code = serializer.validated_data['otp']
 
-        user = _find_user_by_identifier(identifier)
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET', include_customer=False)
         if not user:
             return Response(
                 {"error": "No registered account found with this mobile number."},
                 status=status.HTTP_404_NOT_FOUND,
             )
-
-        user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET')
+        blocked = _account_blocked_response(user)
+        if blocked:
+            return blocked
         if not otp_record:
             return Response(
                 {"valid": False, "error": "Invalid or expired OTP."},
@@ -2895,14 +2954,15 @@ class MPINResetView(APIView):
         otp_code = serializer.validated_data['otp']
         new_mpin = serializer.validated_data['new_mpin']
 
-        user = _find_user_by_identifier(identifier)
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET', include_customer=False)
         if not user:
             return Response(
                 {"error": "No registered account found with this mobile number."},
                 status=status.HTTP_404_NOT_FOUND,
             )
-
-        user, otp_record = _verify_user_otp(identifier, otp_code, 'MPIN_RESET')
+        blocked = _account_blocked_response(user)
+        if blocked:
+            return blocked
         if not otp_record:
             return Response({"error": "Invalid or expired OTP"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2951,19 +3011,15 @@ class LoginOTPVerifyView(APIView):
         otp_code = serializer.validated_data['otp']
         keep_me_signed_in = serializer.validated_data.get('keep_me_signed_in', True)
 
-        user = _find_user_by_identifier(identifier)
+        user, otp_record = _verify_user_otp(identifier, otp_code, 'LOGIN_OTP', include_customer=False)
         if not user:
             return Response(
                 {"error": "No registered account found with this mobile number."},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        if not user.is_active:
-            return Response(
-                {"error": "This account is inactive. Please contact support."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
-        user, otp_record = _verify_user_otp(identifier, otp_code, 'LOGIN_OTP')
+        blocked = _account_blocked_response(user)
+        if blocked:
+            return blocked
         if not otp_record:
             return Response(
                 {"error": "Invalid or expired OTP. Please enter the correct OTP or request a new one."},

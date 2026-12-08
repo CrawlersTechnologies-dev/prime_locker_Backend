@@ -47,6 +47,30 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         return data
 
 
+def build_unique_customer_username(email='', mobile_number=''):
+    """Return a unique username and fallback email so multiple customers can share one mobile_number."""
+    raw_email = (email or '').strip().lower()
+    clean_mob = ''.join(ch for ch in str(mobile_number or '') if ch.isdigit()) or 'cust'
+    candidate = raw_email or f"{clean_mob}@customer.primelocker.com"
+    if not User.objects.filter(username__iexact=candidate).exists():
+        return candidate, (raw_email or candidate)
+    import uuid
+    unique_uname = f"cust_{clean_mob}_{uuid.uuid4().hex[:6]}"
+    return unique_uname, (raw_email or f"{unique_uname}@customer.primelocker.com")
+
+
+def _validate_unique_non_customer_mobile(value, instance=None):
+    """Ensure mobile_number stays unique across Admin/Staff/Partner/Retailer accounts."""
+    if value:
+        value = value.strip()
+        qs = User.objects.filter(mobile_number=value).exclude(role='CUSTOMER')
+        if instance:
+            qs = qs.exclude(pk=instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A user with this mobile number is already registered.")
+    return value
+
+
 def build_auth_user_payload(user):
     return {
         'id': user.id,
@@ -96,14 +120,10 @@ class UserSerializer(serializers.ModelSerializer):
         return value
 
     def validate_mobile_number(self, value):
-        if value:
-            value = value.strip()
-            qs = User.objects.filter(mobile_number=value)
-            if self.instance:
-                qs = qs.exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError("A user with this mobile number is already registered.")
-        return value
+        target_role = self.initial_data.get('role') or getattr(self.instance, 'role', None)
+        if target_role == 'CUSTOMER':
+            return value.strip() if value else value
+        return _validate_unique_non_customer_mobile(value, instance=self.instance)
 
     def create(self, validated_data):
         password = validated_data.pop('password')
@@ -210,14 +230,10 @@ class SuperDistributorSerializer(serializers.ModelSerializer):
         return value
 
     def validate_mobile_number(self, value):
-        if value:
-            value = value.strip()
-            qs = User.objects.filter(mobile_number=value)
-            if self.instance:
-                qs = qs.exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError("A user with this mobile number is already registered.")
-        return value
+        target_role = self.initial_data.get('role') or getattr(self.instance, 'role', None)
+        if target_role == 'CUSTOMER':
+            return value.strip() if value else value
+        return _validate_unique_non_customer_mobile(value, instance=self.instance)
 
     def create(self, validated_data):
         validated_data.pop('confirm_password')
@@ -799,14 +815,8 @@ class CustomerSerializer(serializers.ModelSerializer):
         return value
 
     def validate_mobile_number(self, value):
-        if value:
-            value = value.strip()
-            qs = User.objects.filter(mobile_number=value)
-            if self.instance:
-                qs = qs.exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError("A user with this mobile number is already registered.")
-        return value
+        # Multiple Customer records are allowed to share the same contact mobile number.
+        return value.strip() if value else value
 
     def to_representation(self, instance):
         representation = super().to_representation(instance)
@@ -845,7 +855,12 @@ class CustomerSerializer(serializers.ModelSerializer):
             validated_data['first_name'] = first_name
             validated_data['last_name'] = last_name
         
-        validated_data['username'] = validated_data.get('email')
+        username, resolved_email = build_unique_customer_username(
+            email=validated_data.get('email'),
+            mobile_number=validated_data.get('mobile_number'),
+        )
+        validated_data['username'] = username
+        validated_data['email'] = resolved_email
         
         if 'is_active' not in self.initial_data:
             validated_data['is_active'] = True
@@ -1195,14 +1210,10 @@ class StaffUserSerializer(serializers.ModelSerializer):
         return value
 
     def validate_mobile_number(self, value):
-        if value:
-            value = value.strip()
-            qs = User.objects.filter(mobile_number=value)
-            if self.instance:
-                qs = qs.exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError("A user with this mobile number is already registered.")
-        return value
+        target_role = self.initial_data.get('role') or getattr(self.instance, 'role', None)
+        if target_role == 'CUSTOMER':
+            return value.strip() if value else value
+        return _validate_unique_non_customer_mobile(value, instance=self.instance)
 
     def create(self, validated_data):
         password = validated_data.pop('password')

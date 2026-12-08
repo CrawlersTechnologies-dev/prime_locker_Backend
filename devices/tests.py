@@ -308,6 +308,17 @@ class DevicesBackendTests(TestCase):
         alias_resp = self.client.get(f'/api/devices/{dev.id}/sim/')
         self.assertEqual(alias_resp.status_code, status.HTTP_200_OK)
 
+        # Verify SIM swap via /api/devices/:id/ping/ also triggers sim_monitor
+        swap_resp = self.client.post(f'/api/devices/{dev.id}/ping/', {
+            'sim_operator': 'Airtel 5G',
+            'sim_number': '+919800001111',
+            'sim_serial': '8991100000000009999',
+        }, format='json')
+        self.assertEqual(swap_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(swap_resp.data['sim_details']['sim_changed'])
+        self.assertEqual(swap_resp.data['sim_details']['total_sim_changes'], 1)
+        self.assertEqual(swap_resp.data['sim_details']['slot_1']['carrier'], 'Airtel 5G')
+
     def test_offline_unlock_code_get_endpoints(self):
         """Tests GET endpoints for offline unlock code"""
         dev = Device.objects.create(

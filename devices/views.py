@@ -593,7 +593,20 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if _save_device_location(device, lat, lng, addr=addr, accuracy_raw=acc, save_device=False):
             update_fields.extend(['current_latitude', 'current_longitude', 'current_address', 'last_location_at'])
 
-        # SIM Card telemetry
+        # SIM Card telemetry & swap/removal monitoring
+        from .services.sim_monitor import process_sim_telemetry
+        sim_telemetry_payload = {}
+        for sim_k in (
+            'sim_operator', 'sim_number', 'sim_serial', 'sim_operator_2', 'sim_number_2',
+            'sim_removed', 'sim_state', 'sim_2_removed', 'sim_state_2', 'mdm_carrier_verified',
+        ):
+            val = request.data.get(sim_k) if sim_k in request.data else request.query_params.get(sim_k)
+            if val is not None:
+                sim_telemetry_payload[sim_k] = val
+
+        if sim_telemetry_payload and process_sim_telemetry(device, sim_telemetry_payload, ip_address=get_client_ip(request)):
+            update_fields.extend(['sim_changed', 'sim_change_detected_at', 'sim_history'])
+
         for sim_f in ['sim_operator', 'sim_number', 'sim_serial', 'sim_operator_2', 'sim_number_2']:
             val = request.data.get(sim_f) or request.query_params.get(sim_f)
             if val:

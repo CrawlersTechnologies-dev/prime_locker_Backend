@@ -6,7 +6,7 @@ from datetime import timedelta
 from django.db import transaction, models
 from django.utils import timezone
 from django.views import View
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, render
 from django.http import HttpResponse
 from rest_framework import viewsets, permissions, status
 from rest_framework.views import APIView
@@ -629,6 +629,52 @@ class CustomerEMIContractViewSet(viewsets.ModelViewSet):
             "mandate_auth_url": contract.mandate_auth_url,
             "details": res
         })
+
+    @action(detail=True, methods=['post'], url_path='trigger-autopay')
+    def trigger_autopay(self, request, pk=None):
+        """
+        Triggers a Cashfree UPI AutoPay / eNACH charge (POST /pg/subscriptions/pay)
+        for an installment of this contract against its ACTIVE mandate.
+        """
+        if request.user.role == 'CUSTOMER' or request.user.role == 'STAFF_VIEWER':
+            return Response({"detail": "Only Admin or authorized Retailer can trigger AutoPay debits."}, status=status.HTTP_403_FORBIDDEN)
+
+        contract = self.get_object()
+        installment_id = request.data.get('installment_id')
+        if installment_id:
+            installment = get_object_or_404(EMIInstallment, pk=installment_id, contract=contract)
+        else:
+            installment = contract.installments.exclude(status=InstallmentStatus.PAID).order_by('installment_number').first()
+            if not installment:
+                return Response({"detail": "All installments for this contract are already paid."}, status=status.HTTP_400_BAD_REQUEST)
+
+        res = CashfreeService.raise_mandate_debit(
+            contract=contract,
+            installment=installment,
+            amount=request.data.get('amount'),
+            remarks=request.data.get('remarks'),
+            schedule_date=request.data.get('schedule_date'),
+            user=request.user,
+        )
+        if not res.get('success'):
+            err_code = res.get('status_code') or 400
+            http_status = status.HTTP_502_BAD_GATEWAY if err_code >= 500 else status.HTTP_400_BAD_REQUEST
+            return Response({"detail": res.get('error'), "details": res.get('details')}, status=http_status)
+
+        debit = res['debit']
+        return Response({
+            "message": res.get('message'),
+            "contract_id": contract.id,
+            "installment_id": installment.id,
+            "installment_number": installment.installment_number,
+            "debit_id": debit.id,
+            "transaction_ref": debit.transaction_ref,
+            "payment_id": debit.cf_order_id,
+            "cf_payment_id": debit.cf_payment_id,
+            "amount": float(debit.amount),
+            "payment_status": res.get('payment_status') or debit.status,
+            "simulation": bool(res.get('simulation')),
+        }, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='swap-lock-device')
     def swap_lock_device(self, request, pk=None):
@@ -1405,38 +1451,71 @@ class CashfreeWebhookView(APIView):
             'SUBSCRIPTION_DEBIT_SUCCESS', 'SUBSCRIPTION_PAYMENT_SUCCESS',
             'SUBSCRIPTION_DEBIT_FAILED', 'SUBSCRIPTION_PAYMENT_FAILED',
         ]:
-            sub_info = data.get('subscription', {})
-            payment_info = data.get('payment', {})
-            sub_id = sub_info.get('subscription_id') or payload.get('subscription_id') or payload.get('mandate_id')
-            umrn = sub_info.get('umrn') or data.get('umrn')
-            raw_sub_status = sub_info.get('subscription_status') or data.get('status') or ''
+            sub_info = data.get('subscription') or data.get('subscription_details') or {}
+            payment_info = data.get('payment') or data.get('payment_details') or {}
+            sub_id = sub_info.get('subscription_id') or data.get('subscription_id') or payload.get('subscription_id') or payload.get('mandate_id')
+            umrn = sub_info.get('umrn') or data.get('umrn') or (data.get('authorization_details') or {}).get('authorization_reference')
+            raw_sub_status = str(sub_info.get('subscription_status') or data.get('subscription_status') or data.get('status') or '').strip().upper()
             upi_vpa = sub_info.get('upi_id') or data.get('upi_id') or ''
             if sub_id:
                 now = timezone.now()
-                is_success_event = event_type in (
-                    'MANDATE_SUCCESS', 'SUBSCRIPTION_ACTIVATED', 'MANDATE_REGISTERED',
-                    'SUBSCRIPTION_AUTHENTICATED', 'SUBSCRIPTION_DEBIT_SUCCESS', 'SUBSCRIPTION_PAYMENT_SUCCESS',
+                is_success_event = (
+                    event_type in (
+                        'MANDATE_SUCCESS', 'SUBSCRIPTION_ACTIVATED', 'MANDATE_REGISTERED',
+                        'SUBSCRIPTION_AUTHENTICATED', 'SUBSCRIPTION_DEBIT_SUCCESS', 'SUBSCRIPTION_PAYMENT_SUCCESS',
+                    )
+                    or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status in ('ACTIVE', 'AUTHENTICATED', 'AUTHORIZED'))
                 )
-                is_fail_event = event_type in (
-                    'MANDATE_FAILED', 'SUBSCRIPTION_FAILED', 'SUBSCRIPTION_CANCELLED',
-                    'MANDATE_REVOKED', 'MANDATE_EXPIRED', 'SUBSCRIPTION_DEBIT_FAILED', 'SUBSCRIPTION_PAYMENT_FAILED',
+                is_fail_event = (
+                    event_type in (
+                        'MANDATE_FAILED', 'SUBSCRIPTION_FAILED', 'SUBSCRIPTION_CANCELLED',
+                        'MANDATE_REVOKED', 'MANDATE_EXPIRED', 'SUBSCRIPTION_DEBIT_FAILED', 'SUBSCRIPTION_PAYMENT_FAILED',
+                    )
+                    or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status in ('FAILED', 'CANCELLED', 'CUSTOMER_CANCELLED', 'REVOKED', 'EXPIRED'))
                 )
 
                 contracts = CustomerEMIContract.objects.filter(mandate_id=sub_id)
                 for c in contracts:
                     if event_type in ('SUBSCRIPTION_DEBIT_SUCCESS', 'SUBSCRIPTION_PAYMENT_SUCCESS'):
-                        # Confirm installment payment if installment_id or next unpaid installment provided
                         inst_id = data.get('installment_id') or sub_info.get('installment_id')
-                        target_inst = c.installments.filter(id=inst_id).first() if inst_id else c.installments.exclude(status=InstallmentStatus.PAID).order_by('installment_number').first()
+                        merchant_pay_id = str(payment_info.get('payment_id') or data.get('payment_id') or '').strip()
+                        gateway_pay_id = str(payment_info.get('cf_payment_id') or data.get('cf_payment_id') or '').strip()
+                        target_inst = None
+                        if inst_id:
+                            target_inst = c.installments.filter(id=inst_id).first()
+                        if not target_inst and (merchant_pay_id or gateway_pay_id):
+                            q_tx = models.Q()
+                            if merchant_pay_id:
+                                q_tx |= models.Q(cf_order_id=merchant_pay_id)
+                            if gateway_pay_id:
+                                q_tx |= models.Q(cf_payment_id=gateway_pay_id)
+                            matched_tx = EMIDebitTransaction.objects.filter(contract=c).filter(q_tx).order_by('-initiated_at').first()
+                            if matched_tx and matched_tx.installment:
+                                target_inst = matched_tx.installment
+                        if not target_inst:
+                            target_inst = c.installments.exclude(status=InstallmentStatus.PAID).order_by('installment_number').first()
                         if target_inst and target_inst.status != InstallmentStatus.PAID:
-                            paid_amt = payment_info.get('payment_amount') or target_inst.total_due
-                            pid = str(payment_info.get('cf_payment_id') or f"cf_sub_{uuid.uuid4().hex[:8]}")
+                            paid_amt = payment_info.get('payment_amount') or data.get('payment_amount') or target_inst.total_due
+                            pid = gateway_pay_id or merchant_pay_id or f"cf_sub_{uuid.uuid4().hex[:8]}"
                             CashfreeService.mark_installment_paid(target_inst, paid_amt, pid, notes=f"Cashfree Auto-Debit ({event_type})")
                     elif event_type in ('SUBSCRIPTION_DEBIT_FAILED', 'SUBSCRIPTION_PAYMENT_FAILED'):
                         inst_id = data.get('installment_id') or sub_info.get('installment_id')
-                        target_inst = c.installments.filter(id=inst_id).first() if inst_id else c.installments.exclude(status=InstallmentStatus.PAID).order_by('installment_number').first()
+                        merchant_pay_id = str(payment_info.get('payment_id') or data.get('payment_id') or '').strip()
+                        gateway_pay_id = str(payment_info.get('cf_payment_id') or data.get('cf_payment_id') or '').strip()
+                        target_inst = c.installments.filter(id=inst_id).first() if inst_id else None
+                        if not target_inst and (merchant_pay_id or gateway_pay_id):
+                            q_tx = models.Q()
+                            if merchant_pay_id:
+                                q_tx |= models.Q(cf_order_id=merchant_pay_id)
+                            if gateway_pay_id:
+                                q_tx |= models.Q(cf_payment_id=gateway_pay_id)
+                            matched_tx = EMIDebitTransaction.objects.filter(contract=c).filter(q_tx).order_by('-initiated_at').first()
+                            if matched_tx and matched_tx.installment:
+                                target_inst = matched_tx.installment
+                        if not target_inst:
+                            target_inst = c.installments.exclude(status=InstallmentStatus.PAID).order_by('installment_number').first()
                         fail_msg = payment_info.get('payment_message') or data.get('failure_reason') or 'AutoPay subscription debit failed.'
-                        CashfreeService.mark_debit_failed(c, installment=target_inst, payment_id=payment_info.get('cf_payment_id'), failure_reason=fail_msg, raw_payload=payload)
+                        CashfreeService.mark_debit_failed(c, installment=target_inst, order_id=merchant_pay_id or None, payment_id=gateway_pay_id or None, failure_reason=fail_msg, raw_payload=payload)
                     elif is_success_event:
                         c.mandate_status = 'ACTIVE'
                         c.mandate_umrn = umrn or c.mandate_umrn or f"UMRN{uuid.uuid4().hex[:10].upper()}"
@@ -1445,23 +1524,26 @@ class CashfreeWebhookView(APIView):
                         if upi_vpa:
                             c.mandate_upi_id = upi_vpa
                         c.save()
-                    elif event_type == 'MANDATE_PAUSED':
+                    elif event_type == 'MANDATE_PAUSED' or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status == 'PAUSED'):
                         c.mandate_status = 'PAUSED'
                         c.save(update_fields=['mandate_status'])
-                    elif event_type in ('SUBSCRIPTION_CANCELLED', 'MANDATE_REVOKED'):
+                    elif event_type in ('SUBSCRIPTION_CANCELLED', 'MANDATE_REVOKED') or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status in ('CANCELLED', 'CUSTOMER_CANCELLED', 'REVOKED')):
                         c.mandate_status = 'REVOKED'
                         c.mandate_cancelled_at = now
                         c.save(update_fields=['mandate_status', 'mandate_cancelled_at'])
-                    elif event_type == 'MANDATE_EXPIRED':
+                    elif event_type == 'MANDATE_EXPIRED' or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status == 'EXPIRED'):
                         c.mandate_status = 'EXPIRED'
                         c.save(update_fields=['mandate_status'])
-                    elif event_type in ('MANDATE_FAILED', 'SUBSCRIPTION_FAILED'):
+                    elif event_type in ('MANDATE_FAILED', 'SUBSCRIPTION_FAILED') or (event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status == 'FAILED'):
                         c.mandate_status = 'FAILED'
                         c.save(update_fields=['mandate_status'])
                     elif event_type == 'MANDATE_CREATED':
                         c.mandate_status = 'CREATED'
                         c.mandate_created_at = c.mandate_created_at or now
                         c.save(update_fields=['mandate_status', 'mandate_created_at'])
+                    elif event_type == 'SUBSCRIPTION_STATUS_CHANGED' and raw_sub_status:
+                        c.mandate_status = raw_sub_status
+                        c.save(update_fields=['mandate_status'])
 
                 # Sync Retailer Bank Account & e-Mandate History if matching retailer mandate
                 from accounts.models import (
@@ -1582,7 +1664,7 @@ class CashfreeMandateCheckoutView(View):
             amount = "50000.00"
 
         config = CashfreeService.get_config()
-        cf_mode = 'production' if config.get('ENV') == 'PROD' else 'sandbox'
+        cf_mode = 'production' if str(config.get('ENV') or '').strip().upper() in ('PROD', 'PRODUCTION', 'LIVE') else 'sandbox'
         auth_mode = (request.GET.get('auth_mode') or request.POST.get('auth_mode') or 'UPI').upper()
 
         context = {

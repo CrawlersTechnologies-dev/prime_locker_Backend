@@ -1057,7 +1057,10 @@ class PrimeLockerProRequirementsTests(TestCase):
         self.assertIn('access', alias_login.data)
 
     def test_account_recovery_unregistered_number_rejected(self):
-        """Verifies that all recovery and login endpoints reject unregistered mobile numbers with 404."""
+        """Verifies that all recovery and login endpoints reject unregistered, customer-only, and invalid-prefix numbers."""
+        from django.contrib.auth import get_user_model
+        from accounts.models import PasswordResetOTP
+        UserModel = get_user_model()
         anon = APIClient()
         fake_mobile = '9000000000'
 
@@ -1069,9 +1072,73 @@ class PrimeLockerProRequirementsTests(TestCase):
         resp_login_otp = anon.post('/api/auth/login-otp/send/', {'mobile_number': fake_mobile}, format='json')
         self.assertEqual(resp_login_otp.status_code, status.HTTP_404_NOT_FOUND)
 
-        # Password Reset
+        # Password Reset (request, verify, confirm)
         resp_pwd = anon.post('/api/auth/password-reset-request/', {'mobile_number': fake_mobile}, format='json')
         self.assertEqual(resp_pwd.status_code, status.HTTP_404_NOT_FOUND)
+        resp_pwd_verify = anon.post('/api/auth/password-reset-verify-otp/', {'mobile_number': fake_mobile, 'otp': '123456'}, format='json')
+        self.assertEqual(resp_pwd_verify.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Enrolled CUSTOMER mobile number must NOT receive Partner/Admin Password Reset or Login OTPs
+        cust_mobile = '9811112222'
+        customer = UserModel.objects.create_user(
+            username='cust_only_otp_test',
+            email='cust_only_otp@test.com',
+            password='Password@123',
+            role='CUSTOMER',
+            parent=self.retailer,
+            mobile_number=f'+91{cust_mobile}',
+        )
+        self.assertEqual(anon.post('/api/auth/password-reset-request/', {'mobile_number': cust_mobile}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(anon.post('/api/auth/login-otp/send/', {'mobile_number': cust_mobile}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(anon.post('/api/auth/mpin/forgot/', {'mobile_number': cust_mobile}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(PasswordResetOTP.objects.filter(user=customer).count(), 0)
+
+        # Foreign / extra-digit prefixes must NOT strip down to match registered +919855551234
+        self.assertEqual(anon.post('/api/auth/password-reset-request/', {'mobile_number': '+19855551234'}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(anon.post('/api/auth/login-otp/send/', {'mobile_number': '1239855551234'}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+
+        # Non-retailer accounts (Distributor / Staff / Admin) cannot receive Login or Reset OTPs (Retailer-only)
+        self.assertEqual(anon.post('/api/auth/password-reset-request/', {'mobile_number': '9700000001'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(anon.post('/api/auth/login-otp/send/', {'mobile_number': '9700000001'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(anon.post('/api/auth/mpin/forgot/', {'mobile_number': '9700000001'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(PasswordResetOTP.objects.filter(user=self.distributor).count(), 0)
+
+        # Retailer with no registered mobile number cannot pretend OTP was sent
+        no_mob_retailer = UserModel.objects.create_user(
+            username='nomobile_retailer',
+            email='nomobile_ret@test.com',
+            password='Password@123',
+            role='RETAILER',
+            parent=self.distributor,
+        )
+        self.assertEqual(anon.post('/api/auth/password-reset-request/', {'username': no_mob_retailer.username}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(anon.post('/api/auth/login-otp/send/', {'username': no_mob_retailer.username}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Suspended retailer account is rejected with 403
+        self.retailer.approval_step = 'SUSPENDED'
+        self.retailer.save(update_fields=['approval_step'])
+        try:
+            self.assertEqual(anon.post('/api/auth/password-reset-request/', {'mobile_number': '9855551234'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(anon.post('/api/auth/login-otp/send/', {'mobile_number': '9855551234'}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+        finally:
+            self.retailer.approval_step = 'ACTIVE'
+            self.retailer.save(update_fields=['approval_step'])
+
+        # Resend OTP after 60s cooldown invalidates previous OTP and issues a fresh one
+        from django.utils import timezone
+        from datetime import timedelta
+        first_send = anon.post('/api/auth/login-otp/send/', {'mobile_number': '9855551234'}, format='json')
+        self.assertEqual(first_send.status_code, status.HTTP_200_OK)
+        first_otp = PasswordResetOTP.objects.filter(user=self.retailer, purpose='LOGIN_OTP', is_used=False).latest('created_at')
+        PasswordResetOTP.objects.filter(pk=first_otp.pk).update(created_at=timezone.now() - timedelta(seconds=61))
+        resend = anon.post('/api/auth/login-otp/send/', {'mobile_number': '9855551234'}, format='json')
+        self.assertEqual(resend.status_code, status.HTTP_200_OK)
+        first_otp.refresh_from_db()
+        self.assertTrue(first_otp.is_used)
+        # Old OTP must no longer work
+        self.assertEqual(anon.post('/api/auth/login-otp/verify/', {'mobile_number': '9855551234', 'otp': first_otp.otp}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+        latest_otp = PasswordResetOTP.objects.filter(user=self.retailer, purpose='LOGIN_OTP', is_used=False).latest('created_at')
+        self.assertEqual(anon.post('/api/auth/login-otp/verify/', {'mobile_number': '9855551234', 'otp': latest_otp.otp}, format='json').status_code, status.HTTP_200_OK)
 
     def test_jio_dlt_otp_sms_dispatch_and_validity(self):
         """Verifies Jio DLT compliant OTP SMS format (PRLOCK / 1277179438043729654) and 5-min validity."""
